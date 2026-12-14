@@ -186,8 +186,8 @@ impl ClientShellState {
             return None;
         }
         let layout = self.layout(cols, rows);
-        if self.last_tab_bar_width != Some(layout.tab_bar.width) {
-            self.last_tab_bar_width = Some(layout.tab_bar.width);
+        if self.last_tab_bar_size != Some((layout.tab_bar.width, layout.tab_bar.height)) {
+            self.last_tab_bar_size = Some((layout.tab_bar.width, layout.tab_bar.height));
             self.reveal_focused_tab = true;
         }
         let tab_drag_insert_index = match &self.chrome_drag {
@@ -332,8 +332,8 @@ impl ClientShellState {
                 &self.config.palette,
             )
         };
-        if mode_bar == Some(layout.tab_bar) {
-            self.hits.tabs.clear();
+        if let Some(bar) = mode_bar.filter(|bar| layout.tab_bar.intersects(*bar)) {
+            self.hits.tabs.retain(|(rect, _)| rect.y != bar.y);
             self.hits.new_tab = Rect::default();
             self.hits.tab_scroll_left = Rect::default();
             self.hits.tab_scroll_right = Rect::default();

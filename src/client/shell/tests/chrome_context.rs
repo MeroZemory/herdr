@@ -527,3 +527,281 @@ fn close_confirmation_error_becomes_client_owned_overlay_and_stable_workspace_cl
             if params.workspace_id == "ws_1" && !params.close_group
     ));
 }
+
+fn multi_line_state() -> ClientShellState {
+    let mut projected = snapshot();
+    for index in 2..=9 {
+        let mut tab = projected.tabs[0].clone();
+        tab.tab_id = format!("tab_{index}");
+        tab.number = index;
+        tab.label = format!("작업 {index}");
+        tab.focused = false;
+        projected.tabs.push(tab);
+    }
+    let mut config = ClientShellConfig::from_config(&Config::default());
+    config.multi_line_tabs = true;
+    let mut state = ClientShellState::new(config);
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    state
+}
+
+#[test]
+fn multi_line_tabs_wrap_resize_and_keep_the_pane_visible() {
+    let mut state = multi_line_state();
+    let layout = state.layout(80, 24);
+    assert!(layout.tab_bar.height > 1);
+    assert_eq!(layout.pane_surface.y, layout.tab_bar.bottom());
+    assert_eq!(state.surface_size(80, 24).rows, 24 - layout.tab_bar.height);
+    let frame = state.compose(80, 24).expect("wrapped");
+    assert_eq!(
+        frame.cursor.as_ref().expect("pane cursor").y,
+        layout.pane_surface.y + 1
+    );
+    assert_eq!(state.hits.tabs.len(), 9);
+    assert!(state.hits.tab_scroll_right.is_empty());
+    let plus = state.hits.new_tab;
+    assert_eq!(plus.y, layout.tab_bar.bottom() - 1);
+    assert_eq!(
+        frame.cells[usize::from(plus.y) * 80 + usize::from(plus.x + 1)].symbol,
+        "+"
+    );
+    assert!(state.hits.tabs.last().unwrap().0.right() <= state.hits.new_tab.x);
+    assert_eq!(state.layout(220, 24).tab_bar.height, 1);
+    assert!(state.layout(44, 24).tab_bar.is_empty());
+    state.compose(80, 2).expect("short window");
+    assert_eq!(state.surface_size(80, 2).rows, 1);
+    assert!(!state.hits.tab_scroll_right.is_empty());
+
+    state.config.tab_bar_position = TabBarPositionConfig::Bottom;
+    state.mode = ClientShellMode::Navigate;
+    state.compose(80, 24).expect("bottom mode bar");
+    assert_eq!(state.layout(80, 24).tab_bar.y, layout.pane_surface.height);
+    assert!(!state.hits.tabs.is_empty());
+    assert!(state.hits.tabs.iter().all(|(r, _)| r.y < 23));
+    assert!(state.hits.new_tab.is_empty());
+}
+
+#[test]
+fn multi_line_tabs_fill_adjacent_rows_with_uniform_inactive_tabs() {
+    for position in [TabBarPositionConfig::Top, TabBarPositionConfig::Bottom] {
+        let mut state = multi_line_state();
+        state.config.tab_bar_position = position;
+        let mut projected = state.snapshot.as_deref().unwrap().clone();
+        projected
+            .tab_bar_right
+            .push(crate::protocol::ClientShellTabStatusSegment {
+                text: "HOST".into(),
+                accent: false,
+            });
+        state.set_snapshot(Box::new(projected));
+        let frame = state.compose(80, 24).expect("wrapped tabs");
+        let bar = state.layout(80, 24).tab_bar;
+        let mut rows = state
+            .hits
+            .tabs
+            .iter()
+            .map(|(rect, _)| rect.y)
+            .collect::<Vec<_>>();
+        rows.dedup();
+        assert!(rows.len() > 1);
+        assert_eq!(usize::from(bar.height), rows.len());
+        for (index, &y) in rows.iter().enumerate() {
+            let last = state
+                .hits
+                .tabs
+                .iter()
+                .rfind(|(rect, _)| rect.y == y)
+                .unwrap()
+                .0;
+            if index + 1 < rows.len() {
+                let right = if index == 0 {
+                    bar.right()
+                        - render::tab_bar_status_width(state.snapshot.as_deref().unwrap())
+                        - 1
+                } else {
+                    bar.right()
+                };
+                assert_eq!(
+                    last.right(),
+                    right,
+                    "row {index} must fill its available width"
+                );
+                assert_eq!(rows[index + 1], y + 1);
+                let background = |row: u16| {
+                    let rect = state
+                        .hits
+                        .tabs
+                        .iter()
+                        .rfind(|(rect, _)| rect.y == row)
+                        .unwrap()
+                        .0;
+                    frame.cells[usize::from(row) * usize::from(frame.width) + usize::from(rect.x)]
+                        .bg
+                };
+                assert_eq!(background(y), background(y + 1));
+            } else {
+                assert_eq!(state.hits.new_tab.y, y);
+                assert!(last.right() <= state.hits.new_tab.x);
+            }
+        }
+    }
+}
+
+#[test]
+fn multi_line_tabs_return_to_natural_width_at_exact_single_row_threshold() {
+    let mut state = multi_line_state();
+    state.compose(220, 24).expect("natural tab widths");
+    let natural = state
+        .hits
+        .tabs
+        .iter()
+        .map(|(rect, _)| rect.width)
+        .collect::<Vec<_>>();
+    let threshold = (45..=220)
+        .find(|&width| state.layout(width, 24).tab_bar.height == 1)
+        .expect("single row threshold");
+    assert!(state.layout(threshold - 1, 24).tab_bar.height > 1);
+    for width in [
+        threshold,
+        threshold,
+        threshold - 1,
+        threshold,
+        220,
+        threshold,
+    ] {
+        state.compose(width, 24).expect("resize tab bar");
+        if width == threshold - 1 {
+            assert!(state.layout(width, 24).tab_bar.height > 1);
+        } else {
+            assert_eq!(state.layout(width, 24).tab_bar.height, 1);
+            assert_eq!(
+                state
+                    .hits
+                    .tabs
+                    .iter()
+                    .map(|(rect, _)| rect.width)
+                    .collect::<Vec<_>>(),
+                natural
+            );
+            assert!(state.hits.tab_scroll_left.is_empty());
+            assert!(state.hits.tab_scroll_right.is_empty());
+        }
+    }
+}
+
+#[test]
+fn multi_line_tabs_click_and_drag_across_rows() {
+    let mut state = multi_line_state();
+    state.compose(80, 24).expect("tabs");
+    let first = state.hits.tabs[0].0;
+    let last = state.hits.tabs[8].0;
+    assert!(last.y > first.y);
+    let event = |kind, rect: Rect| {
+        RawInputEvent::Mouse(MouseEvent {
+            kind,
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: KeyModifiers::empty(),
+        })
+    };
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+    let click = state.handle_raw_events(vec![event(down, last), event(up, last)]);
+    assert!(
+        matches!(&click.actions[..], [ClientShellAction::Endpoint { request, .. }]
+        if matches!(&request.method, crate::api::schema::Method::TabFocus(target) if target.tab_id == "tab_9"))
+    );
+    state.handle_raw_events(vec![
+        event(down, first),
+        event(MouseEventKind::Drag(MouseButton::Left), last),
+    ]);
+    let frame = state.compose(80, 24).expect("drag");
+    assert!(frame
+        .cells
+        .chunks(80)
+        .nth(last.y as usize)
+        .unwrap()
+        .iter()
+        .any(|cell| cell.symbol == "│"));
+    let drop = state.handle_raw_events(vec![event(up, last)]);
+    assert!(
+        matches!(&drop.actions[..], [ClientShellAction::Endpoint { request, .. }]
+        if matches!(&request.method, crate::api::schema::Method::TabMove(params) if params.tab_id == "tab_1" && params.insert_index == 8))
+    );
+}
+
+#[test]
+fn multi_line_tabs_settings_and_status() {
+    let mut state = multi_line_state();
+    let mut projected = state.snapshot.as_deref().unwrap().clone();
+    projected
+        .tab_bar_right
+        .push(crate::protocol::ClientShellTabStatusSegment {
+            text: "HOST".into(),
+            accent: false,
+        });
+    projected.tabs[1].label = "wide".repeat(40);
+    projected.tabs[8].focused = true;
+    projected.tabs[0].focused = false;
+    projected.focused_tab_id = Some("tab_9".into());
+    state.set_snapshot(Box::new(projected));
+    let frame = state.compose(80, 24).unwrap();
+    assert_eq!(state.hits.tabs.len(), 9);
+    assert!(frame.cells[..80]
+        .iter()
+        .map(|c| c.symbol.as_str())
+        .collect::<String>()
+        .contains("HOST"));
+    state.open_settings_overlay();
+    state.handle_input_bytes(b"\t");
+    state.handle_input_bytes(b"\t");
+    assert!(matches!(
+        state.overlay,
+        Some(ClientShellOverlay::Settings(ClientSettingsOverlay {
+            section: ClientSettingsSection::Tabs,
+            selected: 0,
+            ..
+        }))
+    ));
+    state.cancel_settings_overlay();
+    state.config.multi_line_tabs = false;
+    state.compose(80, 24).unwrap();
+    assert!(state.hits.tabs.iter().any(|(_, id)| id == "tab_9"));
+    assert!(!state.hits.tab_scroll_right.is_empty());
+}
+
+#[test]
+fn multi_line_tabs_outline_inactive_tabs_without_shrinking_the_selection() {
+    use crate::protocol::render_ansi::{BlitEncoder, OVERLINED};
+    let mut state = multi_line_state();
+    let frame = state.compose(80, 24).unwrap().frame;
+    let bar = state.layout(80, 24).tab_bar;
+    assert!(bar.height > 1);
+    let overlay = frame.to_ratatui_buffer().unwrap();
+    for (rect, id) in &state.hits.tabs {
+        let focused = id == "tab_1";
+        let row = &frame.cells[usize::from(rect.y * frame.width)..];
+        let start = &row[usize::from(rect.x)];
+        let end = &row[usize::from(rect.right() - 1)];
+        let sides = (start.symbol.as_str(), end.symbol.as_str());
+        assert_eq!(sides, if focused { (" ", " ") } else { ("▏", "▕") });
+        assert_eq!(start.modifier & OVERLINED.bits() != 0, !focused);
+        assert_eq!(
+            overlay[(rect.x, rect.y)].modifier.contains(OVERLINED),
+            !focused
+        );
+    }
+    let mut encoder = BlitEncoder::new();
+    let full = encoder.encode(&frame, true);
+    let has_edge = |bytes: &[u8]| String::from_utf8_lossy(bytes).contains(";53m");
+    assert!(has_edge(&full.bytes));
+    encoder.commit(frame, full);
+    let same = state.compose(80, 24).unwrap().frame;
+    assert!(!has_edge(&encoder.encode(&same, false).bytes));
+    let single = state.compose(220, 24).unwrap().frame;
+    assert!(single
+        .cells
+        .iter()
+        .all(|c| c.modifier & OVERLINED.bits() == 0 && !matches!(c.symbol.as_str(), "▏" | "▕")));
+}

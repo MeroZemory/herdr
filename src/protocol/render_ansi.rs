@@ -35,6 +35,11 @@ use crate::protocol::{
     underline_style_from_modifier, CellData, CursorState, FrameData, PaneSurfacePatchRow,
 };
 
+// Local decoration on composed client frames. Ratatui has no overline flag.
+// Keep clear of its flags (bits 0..=8) and the underline style (bits 12..=15).
+pub(crate) const OVERLINED: ratatui::style::Modifier =
+    ratatui::style::Modifier::from_bits_retain(1 << 11);
+
 const REVERSED_MODIFIER: u16 = 1 << 6;
 const SYNC_OUTPUT_END: &[u8] = b"\x1b[?2026l";
 
@@ -479,6 +484,9 @@ fn build_sgr(fg: u32, bg: u32, modifier: u16) -> String {
     );
     parts.push(color_to_sgr_fg(fg));
     parts.push(color_to_sgr_bg(bg));
+    if modifier & OVERLINED.bits() != 0 {
+        parts.push("53".to_owned());
+    }
     format!("\x1b[{}m", parts.join(";"))
 }
 

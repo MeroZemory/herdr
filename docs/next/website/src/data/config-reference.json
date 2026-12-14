@@ -1006,6 +1006,12 @@
           "description": "Hide the tab row when the workspace has one tab."
         },
         {
+          "key": "ui.multi_line_tabs",
+          "type": "boolean",
+          "default": "false",
+          "description": "Wrap desktop tabs onto additional rows when they no longer fit on one row."
+        },
+        {
           "key": "ui.tab_bar_position",
           "type": "enum",
           "default": "\"top\"",

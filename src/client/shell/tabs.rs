@@ -4,6 +4,128 @@ const TAB_SCROLL_BUTTON_WIDTH: u16 = 3;
 const MIN_TAB_STRIP_WIDTH: u16 =
     MIN_TAB_WIDTH + NEW_TAB_WIDTH + TAB_SCROLL_BUTTON_WIDTH.saturating_mul(2);
 
+fn tab_width(tab: &ClientShellTab) -> u16 {
+    display_width(&tab.label)
+        .saturating_add(if tab.zoomed { 6 } else { 4 })
+        .max(MIN_TAB_WIDTH)
+}
+
+struct TabRow {
+    count: u16,
+    width: u16,
+    spare: u16,
+}
+
+// Always break rows using intrinsic label widths. Extra padding is a drawing
+// decision and must never feed back into the next layout or resize.
+fn tab_rows(
+    widths: impl Iterator<Item = u16>,
+    first_width: u16,
+    full_width: u16,
+    new_tab_width: u16,
+) -> impl Iterator<Item = TabRow> {
+    let mut widths = widths.peekable();
+    let mut pending = widths.next();
+    let mut row_width = first_width;
+    std::iter::from_fn(move || {
+        let mut desired = pending.take()?;
+        let mut count = 0;
+        let mut used = 0u16;
+        let mut width = row_width;
+        loop {
+            let last = widths.peek().is_none();
+            let limit = if last {
+                width.saturating_sub(new_tab_width)
+            } else {
+                width
+            };
+            let start = used.saturating_add(u16::from(count > 0));
+            if count > 0 && desired > limit.saturating_sub(start) {
+                pending = Some(desired);
+                break;
+            }
+            count += 1;
+            used = start.saturating_add(desired).min(limit);
+            let Some(next) = widths.next() else {
+                width = limit;
+                break;
+            };
+            desired = next;
+        }
+        row_width = full_width;
+        Some(TabRow {
+            count,
+            width,
+            spare: width - used,
+        })
+    })
+}
+
+pub(crate) fn wrapped_tab_height(snapshot: &ClientShellSnapshot, area: Rect, mouse: bool) -> u16 {
+    let widths = snapshot
+        .tabs
+        .iter()
+        .filter(|tab| Some(tab.workspace_id.as_str()) == snapshot.focused_workspace_id.as_deref())
+        .map(tab_width);
+    let rows = tab_rows(
+        widths,
+        tab_bar_content_area(snapshot, area).width,
+        area.width,
+        if mouse { NEW_TAB_WIDTH } else { 0 },
+    )
+    .count();
+    u16::try_from(rows.max(1)).unwrap_or(u16::MAX)
+}
+
+fn wrapped_tabs(
+    widths: &[u16],
+    area: Rect,
+    first_width: u16,
+    new_tab_width: u16,
+) -> impl Iterator<Item = Rect> + '_ {
+    let mut labels = widths;
+    let mut y = area.y;
+    let mut rows = tab_rows(
+        widths.iter().copied(),
+        first_width,
+        area.width,
+        new_tab_width,
+    )
+    .peekable();
+    std::iter::from_fn(move || {
+        let mut row = rows.next()?;
+        // Avoid stretching a lone trailing tab across a nearly empty row.
+        // Move a boundary only if it reduces the difference in unused space.
+        if let Some(next) = rows.peek_mut() {
+            while row.count > 1 {
+                let cost = labels[usize::from(row.count - 1)].saturating_add(1);
+                if cost >= next.spare.saturating_sub(row.spare) {
+                    break;
+                }
+                row.count -= 1;
+                row.spare += cost;
+                next.count += 1;
+                next.spare -= cost;
+            }
+        }
+        let mut x = area.x;
+        let top = y;
+        y = y.saturating_add(1);
+        let extra = row.spare / row.count;
+        let remainder = row.spare % row.count;
+        let (items, rest) = labels.split_at(usize::from(row.count));
+        labels = rest;
+        Some((0..row.count).map(move |index| {
+            let width =
+                items[usize::from(index)].min(row.width) + extra + u16::from(index < remainder);
+            let rect = Rect::new(x, top, width, 1);
+            x = rect.right().saturating_add(1);
+            rect
+        }))
+    })
+    .flatten()
+}
+
 pub(crate) fn render_tab_bar(
     buffer: &mut Buffer,
     area: Rect,
@@ -21,13 +143,7 @@ pub(crate) fn render_tab_bar(
         .iter()
         .filter(|tab| Some(tab.workspace_id.as_str()) == snapshot.focused_workspace_id.as_deref())
         .collect::<Vec<_>>();
-    let desired_widths = tabs
-        .iter()
-        .map(|tab| {
-            let label = tab_label(tab);
-            display_width(&label).saturating_add(4).max(MIN_TAB_WIDTH)
-        })
-        .collect::<Vec<_>>();
+    let desired_widths = tabs.iter().map(|tab| tab_width(tab)).collect::<Vec<_>>();
     let content = tab_bar_content_area(snapshot, area);
     let mouse_chrome = config.mouse_capture;
     let new_tab_width = if mouse_chrome { NEW_TAB_WIDTH } else { 0 };
@@ -37,8 +153,10 @@ pub(crate) fn render_tab_bar(
         .fold(0_u16, u16::saturating_add)
         .saturating_add(tabs.len().saturating_sub(1).min(u16::MAX as usize) as u16)
         .saturating_add(new_tab_width);
-    let overflow =
-        desired_total > content.width && (!mouse_chrome || content.width >= MIN_TAB_STRIP_WIDTH);
+    let multiline = area.height > 1;
+    let overflow = !multiline
+        && desired_total > content.width
+        && (!mouse_chrome || content.width >= MIN_TAB_STRIP_WIDTH);
     let available = if overflow && mouse_chrome {
         content
             .width
@@ -47,7 +165,11 @@ pub(crate) fn render_tab_bar(
     } else {
         content.width.saturating_sub(new_tab_width)
     };
-    let max_scroll = max_tab_scroll(&desired_widths, available);
+    let max_scroll = if overflow {
+        max_tab_scroll(&desired_widths, available)
+    } else {
+        0
+    };
     if !overflow {
         *tab_scroll = 0;
     } else if *reveal_focused_tab {
@@ -89,17 +211,22 @@ pub(crate) fn render_tab_bar(
         content.right().saturating_sub(new_tab_width)
     };
 
+    let mut wrapped = wrapped_tabs(&desired_widths, area, content.width, new_tab_width);
     let mut first_visible = None;
     let mut last_visible = None;
     for (index, tab) in tabs.iter().enumerate().skip(*tab_scroll) {
         let name = tab_label(tab);
         let desired = desired_widths[index];
-        let remaining = tab_right.saturating_sub(x);
-        let width = desired.min(remaining);
+        let rect = if multiline {
+            let Some(rect) = wrapped.next() else { break };
+            rect
+        } else {
+            Rect::new(x, area.y, desired.min(tab_right.saturating_sub(x)), 1)
+        };
+        let width = rect.width;
         if width == 0 {
             break;
         }
-        let rect = Rect::new(x, area.y, width, 1);
         let style = if tab.focused {
             let base = Style::default()
                 .fg(palette.accent_foreground())
@@ -109,25 +236,36 @@ pub(crate) fn render_tab_bar(
             } else {
                 base
             }
+        } else if multiline {
+            Style::default()
+                .fg(palette.text)
+                .bg(palette.surface0)
+                .add_modifier(crate::protocol::render_ansi::OVERLINED)
         } else if tab.custom_label {
             Style::default().fg(palette.overlay1).bg(palette.surface0)
         } else {
             Style::default().fg(palette.overlay0).bg(palette.surface0)
         };
         let padding = width.saturating_sub(display_width(&name));
-        let left = padding / 2;
-        let text = format!(
-            "{empty:left$}{name}{empty:right_padding$}",
-            empty = "",
-            left = left as usize,
-            right_padding = padding.saturating_sub(left) as usize,
-        );
+        let left = usize::from(padding / 2);
+        let right = usize::from(padding) - left;
+        // Use the outermost padding cells without changing the label or hit area.
+        let text = if multiline && !tab.focused && left > 0 {
+            format!(
+                "▏{empty:l$}{name}{empty:r$}▕",
+                empty = "",
+                l = left - 1,
+                r = right - 1
+            )
+        } else {
+            format!("{empty:left$}{name}{empty:right$}", empty = "")
+        };
         put_text(buffer, rect.x, rect.y, rect.width, &text, style);
         hits.tabs.push((rect, tab.tab_id.clone()));
         first_visible.get_or_insert(index);
         last_visible = Some(index);
-        x = x.saturating_add(width + 1);
-        if width < desired {
+        x = rect.right().saturating_add(1);
+        if !multiline && width < desired {
             break;
         }
     }
@@ -159,10 +297,16 @@ pub(crate) fn render_tab_bar(
             1,
         );
     } else if mouse_chrome {
+        let right = if multiline {
+            area.right()
+        } else {
+            content.right()
+        };
+        let start = x.min(right.saturating_sub(NEW_TAB_WIDTH)).max(area.x);
         hits.new_tab = Rect::new(
-            x.min(content.right()),
-            area.y,
-            content.right().saturating_sub(x).min(NEW_TAB_WIDTH),
+            start,
+            area.bottom().saturating_sub(1),
+            right.saturating_sub(start).min(NEW_TAB_WIDTH),
             1,
         );
     }
@@ -170,7 +314,7 @@ pub(crate) fn render_tab_bar(
         put_text(
             buffer,
             hits.new_tab.x,
-            area.y,
+            hits.new_tab.y,
             hits.new_tab.width,
             " + ",
             Style::default().fg(palette.overlay1).bg(palette.panel_bg),
@@ -209,11 +353,11 @@ pub(crate) fn render_tab_bar(
     }
 
     if let Some(insert_index) = tab_drag_insert_index {
-        if let Some(indicator_x) = tab_drop_indicator_x(hits, &tabs, insert_index) {
+        if let Some((indicator_x, y)) = tab_drop_indicator(hits, &tabs, insert_index) {
             put_text(
                 buffer,
-                indicator_x.min(content.right().saturating_sub(1)),
-                area.y,
+                indicator_x.clamp(area.x, area.right().saturating_sub(1)),
+                y,
                 1,
                 "│",
                 Style::default().fg(palette.accent),
@@ -291,11 +435,11 @@ fn render_tab_bar_status(
     }
 }
 
-fn tab_drop_indicator_x(
+fn tab_drop_indicator(
     hits: &ShellHitMap,
     tabs: &[&ClientShellTab],
     insert_index: usize,
-) -> Option<u16> {
+) -> Option<(u16, u16)> {
     let visible = hits
         .tabs
         .iter()
@@ -308,21 +452,27 @@ fn tab_drop_indicator_x(
     let (first_index, first_rect) = *visible.first()?;
     let (last_index, last_rect) = *visible.last()?;
     if insert_index == 0 {
-        return Some(if first_index == 0 {
-            first_rect.x
-        } else {
-            hits.tab_scroll_left.right()
-        });
+        return Some((
+            if first_index == 0 {
+                first_rect.x
+            } else {
+                hits.tab_scroll_left.right()
+            },
+            first_rect.y,
+        ));
     }
     if let Some((_, rect)) = visible.iter().find(|(index, _)| *index == insert_index) {
-        return Some(rect.x.saturating_sub(1));
+        return Some((rect.x.saturating_sub(1).max(first_rect.x), rect.y));
     }
     if insert_index >= tabs.len() {
-        return Some(if last_index + 1 >= tabs.len() {
-            last_rect.right()
-        } else {
-            hits.tab_scroll_right.x.saturating_sub(1)
-        });
+        return Some((
+            if last_index + 1 >= tabs.len() {
+                last_rect.right()
+            } else {
+                hits.tab_scroll_right.x.saturating_sub(1)
+            },
+            last_rect.y,
+        ));
     }
     None
 }
@@ -381,7 +531,29 @@ fn tab_label(tab: &ClientShellTab) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::max_tab_scroll;
+    use super::{max_tab_scroll, wrapped_tabs, Rect};
+
+    #[test]
+    fn wrapping_balances_a_single_trailing_tab_without_changing_intrinsic_widths() {
+        let widths = [8, 13, 13, 13, 13, 13, 13, 13];
+        let layout =
+            |width| wrapped_tabs(&widths, Rect::new(0, 0, width, 2), width, 3).collect::<Vec<_>>();
+        let near = layout(108);
+        assert_eq!(
+            near.iter().map(|rect| rect.y).collect::<Vec<_>>(),
+            [0, 0, 0, 0, 1, 1, 1, 1]
+        );
+        assert_eq!(near[3].right(), 108);
+        assert_eq!(near[7].right(), 105);
+        assert_eq!(
+            layout(109)
+                .iter()
+                .map(|rect| rect.width)
+                .collect::<Vec<_>>(),
+            widths
+        );
+        assert_eq!(layout(108), near);
+    }
 
     #[test]
     fn trailing_scroll_limit_accounts_for_full_widths_and_separators() {

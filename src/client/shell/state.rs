@@ -20,6 +20,7 @@ pub(crate) struct ClientShellConfig {
     pub(super) sidebar_collapsed_mode: SidebarCollapsedModeConfig,
     pub(super) mobile_width_threshold: u16,
     pub(super) tab_bar_position: TabBarPositionConfig,
+    pub(super) multi_line_tabs: bool,
     pub(super) hide_tab_bar_when_single_tab: bool,
     pub(super) spaces: SpacesSidebarConfig,
     pub(super) agents: crate::config::AgentsSidebarConfig,
@@ -385,6 +386,7 @@ pub(super) struct ClientGlobalMenuOverlay {
 pub(super) enum ClientSettingsSection {
     Theme,
     Indicators,
+    Tabs,
     Sound,
     Toast,
     Integrations,
@@ -394,6 +396,7 @@ impl ClientSettingsSection {
     pub(super) const ALL: &[Self] = &[
         Self::Theme,
         Self::Indicators,
+        Self::Tabs,
         Self::Sound,
         Self::Toast,
         Self::Integrations,
@@ -403,6 +406,7 @@ impl ClientSettingsSection {
         match self {
             Self::Theme => "theme",
             Self::Indicators => "indicators",
+            Self::Tabs => "tabs",
             Self::Sound => "sound",
             Self::Toast => "toasts",
             Self::Integrations => "integrations",
@@ -892,7 +896,7 @@ pub(crate) struct ClientShellState {
     pub(super) reveal_mobile_workspace: bool,
     pub(super) mobile_switcher_suspended: bool,
     pub(super) reveal_focused_tab: bool,
-    pub(super) last_tab_bar_width: Option<u16>,
+    pub(super) last_tab_bar_size: Option<(u16, u16)>,
     pub(super) last_composed_size: Option<(u16, u16)>,
     pub(super) last_composed_at: Option<std::time::Instant>,
     pub(super) selection_repaint_deadline: Option<std::time::Instant>,
@@ -1066,7 +1070,7 @@ impl ClientShellState {
             reveal_mobile_workspace: false,
             mobile_switcher_suspended: false,
             reveal_focused_tab: true,
-            last_tab_bar_width: None,
+            last_tab_bar_size: None,
             last_composed_size: None,
             last_composed_at: None,
             selection_repaint_deadline: None,
@@ -1220,13 +1224,29 @@ impl ClientShellState {
     }
 
     pub(super) fn layout(&self, cols: u16, rows: u16) -> ClientShellLayout {
-        self.config.layout(
+        let mut layout = self.config.layout(
             cols,
             rows,
             self.sidebar_collapsed,
             self.focused_tab_count(),
             self.sidebar_width,
-        )
+        );
+        if self.config.multi_line_tabs && !layout.tab_bar.is_empty() {
+            if let Some(snapshot) = self.snapshot.as_deref() {
+                let height =
+                    render::wrapped_tab_height(snapshot, layout.tab_bar, self.config.mouse_capture);
+                // Keep at least one terminal row. The single-line controls can reach every tab.
+                if height > 1 && height < rows {
+                    layout.tab_bar.height = height;
+                    layout.pane_surface.height = rows - height;
+                    match self.config.tab_bar_position {
+                        TabBarPositionConfig::Top => layout.pane_surface.y = height,
+                        TabBarPositionConfig::Bottom => layout.tab_bar.y = rows - height,
+                    }
+                }
+            }
+        }
+        layout
     }
 
     pub(crate) fn surface_size(&self, cols: u16, rows: u16) -> ClientSurfaceSize {
@@ -1254,7 +1274,7 @@ impl ClientShellState {
         self.reveal_mobile_workspace = false;
         self.mobile_switcher_suspended = false;
         self.reveal_focused_tab = true;
-        self.last_tab_bar_width = None;
+        self.last_tab_bar_size = None;
         self.last_composed_size = None;
         self.last_composed_at = None;
         self.selection_repaint_deadline = None;

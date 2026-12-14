@@ -3,6 +3,7 @@ pub(crate) enum ConfigEdit<'a> {
     Theme(&'a str),
     StatusIndicators(super::StatusIndicatorStyle),
     Sound(bool),
+    MultiLineTabs(bool),
     ToastDelivery(super::ToastDelivery),
 }
 
@@ -12,6 +13,7 @@ impl ConfigEdit<'_> {
             Self::Theme(_) => "theme",
             Self::StatusIndicators(_) => "status indicators",
             Self::Sound(_) => "sound setting",
+            Self::MultiLineTabs(_) => "multi-line tabs setting",
             Self::ToastDelivery(_) => "toast setting",
         }
     }
@@ -29,6 +31,9 @@ impl ConfigEdit<'_> {
                 "status_indicators",
                 &format!("\"{}\"", style.as_str()),
             ),
+            Self::MultiLineTabs(enabled) => {
+                super::upsert_section_bool(content, "ui", "multi_line_tabs", enabled)
+            }
             Self::Sound(enabled) => {
                 super::upsert_section_bool(content, "ui.sound", "enabled", enabled)
             }
@@ -77,6 +82,19 @@ pub(crate) fn write_edit(edit: ConfigEdit<'_>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_line_tabs_edit_persists_and_preserves_other_settings() {
+        let content = "[ui]\nmouse_capture = false\nmulti_line_tabs = false\n";
+        let enabled = ConfigEdit::MultiLineTabs(true).apply(content);
+        let config: crate::config::Config = toml::from_str(&enabled).unwrap();
+        assert!(config.ui.multi_line_tabs);
+        assert!(!config.ui.mouse_capture);
+        let disabled = ConfigEdit::MultiLineTabs(false).apply(&enabled);
+        let config: crate::config::Config = toml::from_str(&disabled).unwrap();
+        assert!(!config.ui.multi_line_tabs);
+        assert!(!config.ui.mouse_capture);
+    }
 
     #[test]
     fn update_file_at_does_not_move_a_leading_bom_into_the_file() {

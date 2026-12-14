@@ -315,6 +315,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # New tabs can still be created with the configured keybinding.
 # hide_tab_bar_when_single_tab = false
 
+# Wrap tabs across multiple rows.
+# multi_line_tabs = false
+
 # Desktop tab row placement: "top" or "bottom".
 # tab_bar_position = "top"
 

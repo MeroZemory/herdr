@@ -883,7 +883,11 @@ impl FrameData {
                 cell.set_symbol(&cell_data.symbol);
                 cell.fg = u32_to_color(cell_data.fg);
                 cell.bg = u32_to_color(cell_data.bg);
-                cell.modifier = u16_to_modifier(cell_data.modifier);
+                // Preserve the client-only overline when composing overlays.
+                cell.modifier = u16_to_modifier(cell_data.modifier)
+                    | ratatui::style::Modifier::from_bits_retain(
+                        cell_data.modifier & super::render_ansi::OVERLINED.bits(),
+                    );
                 cell.skip = cell_data.skip;
             }
         }

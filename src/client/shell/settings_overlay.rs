@@ -170,6 +170,18 @@ pub(super) fn render_settings_overlay(
                 &mut choice_hits,
             );
         }
+        ClientSettingsSection::Tabs => {
+            render_choice_section(
+                buffer,
+                content,
+                "multi-line tabs",
+                "wrap tabs across multiple rows",
+                &["on", "off"],
+                settings.selected,
+                palette,
+                &mut choice_hits,
+            );
+        }
         ClientSettingsSection::Sound => {
             render_choice_section(
                 buffer,
