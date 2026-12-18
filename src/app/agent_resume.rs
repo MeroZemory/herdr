@@ -93,6 +93,15 @@ impl App {
         if !self.has_pending_agent_resumes() {
             self.next_agent_resume_at = None;
         }
+        if let Some(retry_at) = self.shell_on_demand.take_resume_retry() {
+            // A resume waits for the shell probe or the governor.
+            if self.has_pending_agent_resumes() {
+                self.pending_agent_resume_deadline = Some(
+                    self.pending_agent_resume_deadline
+                        .map_or(retry_at, |deadline| deadline.max(retry_at)),
+                );
+            }
+        }
         changed
     }
 
@@ -263,6 +272,24 @@ impl App {
             return true;
         }
 
+        let now = Instant::now();
+        if self.shell_on_demand.enabled {
+            match self.start_pending_agent_resume_on_demand(
+                pane_id,
+                &terminal_id,
+                &cwd,
+                &plan,
+                rows,
+                cols,
+                &launch_env,
+                now,
+            ) {
+                super::shell_on_demand::OnDemandResume::Started => return true,
+                super::shell_on_demand::OnDemandResume::Deferred => return false,
+                super::shell_on_demand::OnDemandResume::Legacy => {}
+            }
+        }
+
         let runtime = match crate::terminal::TerminalRuntime::spawn(
             pane_id,
             rows,
@@ -286,6 +313,9 @@ impl App {
                     err = %err,
                     "failed to start shell for deferred agent resume"
                 );
+                if self.shell_on_demand.enabled {
+                    self.note_shell_start_failed(&terminal_id, now);
+                }
                 if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                     terminal.pending_agent_resume_plan = None;
                     terminal.restore_error = Some(format!("Could not start the saved shell: {err}. Fix the shell configuration and restart this session."));
@@ -313,6 +343,9 @@ impl App {
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
             terminal.pending_agent_resume_plan = None;
             terminal.respawn_shell_on_exit = false;
+        }
+        if self.shell_on_demand.enabled {
+            self.note_legacy_resume_shell_started(&terminal_id, now);
         }
         true
     }

@@ -187,6 +187,53 @@ impl App {
         if terminal.is_agent_terminal() || terminal.managed_agent_kind().is_some() {
             return Err(AgentStartError::TargetBusy(params.pane_id));
         }
+        if self.shell_on_demand.enabled
+            && self
+                .terminal_runtimes
+                .get(&terminal_id)
+                .is_some_and(|runtime| runtime.is_detached())
+        {
+            // A dormant pane has no shell to type into: start the agent directly
+            // or let the shell start with the command queued (design 6.3, A5).
+            let mut argv = vec![crate::detect::interactive_agent_executable(kind).to_string()];
+            argv.extend(params.args);
+            let timeout = Duration::from_millis(
+                params
+                    .timeout_ms
+                    .unwrap_or(DEFAULT_AGENT_START_TIMEOUT.as_millis() as u64),
+            );
+            if timeout <= AGENT_START_SETTLE_DELAY || timeout > MAX_AGENT_START_TIMEOUT {
+                return Err(AgentStartError::InvalidTimeout);
+            }
+            let now = Instant::now();
+            self.start_agent_on_dormant_pane(ws_idx, pane_id, &terminal_id, &argv, now)
+                .map_err(|err| match err {
+                    super::shell_on_demand::DormantStartError::Busy => {
+                        AgentStartError::TargetBusy(params.pane_id.clone())
+                    }
+                    super::shell_on_demand::DormantStartError::InvalidArgument => {
+                        AgentStartError::InvalidArgument
+                    }
+                    super::shell_on_demand::DormantStartError::Input(err) => {
+                        AgentStartError::InputFailed(err)
+                    }
+                })?;
+            let terminal = self
+                .state
+                .terminals
+                .get_mut(&terminal_id)
+                .ok_or_else(|| AgentStartError::TargetUnavailable(params.pane_id.clone()))?;
+            terminal.begin_managed_agent(name, kind, now, AGENT_START_SETTLE_DELAY, timeout);
+            if let Some(session) = persisted_agent_session {
+                terminal.set_managed_agent_launch_session(session);
+            }
+            self.state.mark_session_dirty();
+            self.schedule_session_save();
+            let agent = self
+                .agent_info(ws_idx, pane_id)
+                .ok_or(AgentStartError::TargetUnavailable(params.pane_id))?;
+            return Ok((agent, argv));
+        }
         let runtime = self
             .terminal_runtimes
             .get(&terminal_id)

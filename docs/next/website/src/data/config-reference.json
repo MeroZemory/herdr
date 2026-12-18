@@ -1509,6 +1509,12 @@
           "description": "Persist pane screen history to session-history.json."
         },
         {
+          "key": "experimental.shell_on_demand",
+          "type": "boolean",
+          "default": "true on Windows",
+          "description": "Windows only: start a pane's shell on its first input instead of eagerly, and start resumed agents and agent start launches directly when the configured shell would run the same program. Ignored on other targets."
+        },
+        {
           "key": "experimental.reveal_hidden_cursor_for_cjk_ime",
           "type": "boolean",
           "default": "false",

@@ -498,11 +498,23 @@ pub(super) fn render_panes(
 
     for info in pane_infos {
         if let Some(rt) = app.runtime_for_pane_in_workspace(terminal_runtimes, ws_idx, info.id) {
-            let show_cursor = info.is_focused
+            let dormant = rt.is_detached();
+            let show_cursor = !dormant
+                && info.is_focused
                 && !pane_is_scrolled_back(rt)
                 && app.pane_exposes_host_cursor(ws_idx, info.id);
             rt.render(frame, info.inner_rect, show_cursor);
             render_pane_scrollbar(app, frame, info, rt);
+            if dormant {
+                if let Some(terminal) = ws
+                    .tabs
+                    .get(target.tab_index)
+                    .and_then(|tab| tab.terminal_id(info.id))
+                    .and_then(|id| app.terminals.get(id))
+                {
+                    render_dormant_hint(frame, info.inner_rect, rt, &terminal.cwd);
+                }
+            }
         } else if let Some(reason) = ws
             .tabs
             .get(target.tab_index)
@@ -518,6 +530,26 @@ pub(super) fn render_panes(
     }
 
     render_pane_borders(app, ws, pane_infos, split_borders, frame);
+}
+
+/// Shell on demand: one dim line at the bottom of a pane without a process.
+fn render_dormant_hint(
+    frame: &mut Frame,
+    area: Rect,
+    runtime: &crate::terminal::TerminalRuntime,
+    cwd: &std::path::Path,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let hint = crate::launch_resolve::dormant_hint(runtime.detached_notice(), cwd);
+    let line = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+    frame.render_widget(ratatui::widgets::Clear, line);
+    frame.render_widget(
+        Paragraph::new(hint)
+            .style(ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::DIM)),
+        line,
+    );
 }
 
 pub(crate) fn popup_pane_rects(app: &AppState, area: Rect) -> Option<(Rect, Rect)> {

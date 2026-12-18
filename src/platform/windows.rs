@@ -17,11 +17,13 @@ mod clipboard_image;
 mod config_backup;
 mod notifications;
 mod power;
+mod shell_probe;
 pub(crate) use notifications::{
     foreground_desktop_notification_host, maybe_activate_desktop_notification,
     show_actionable_desktop_notification, show_desktop_notification,
 };
 pub(crate) use power::monitor_host_power;
+pub(crate) use shell_probe::run_shell_probe;
 
 static ALLOW_UNELEVATED_CLIENTS: OnceLock<bool> = OnceLock::new();
 
@@ -1454,6 +1456,74 @@ fn detached_custom_command_process_with_comspec(
     process
 }
 
+/// Whether `path` is an app-execution alias (`IO_REPARSE_TAG_APPEXECLINK`),
+/// such as the Microsoft Store `pwsh.exe` under `WindowsApps`. Such a file
+/// cannot be opened (error 1920) but `CreateProcessW` starts it by path.
+pub(crate) fn is_app_execution_alias(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+    };
+    const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut data = MaybeUninit::<WIN32_FIND_DATAW>::zeroed();
+    // SAFETY: `wide` is NUL-terminated and `data` is a valid out pointer.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), data.as_mut_ptr()) };
+    if handle.is_null() || handle as isize == -1 {
+        return false;
+    }
+    // SAFETY: FindFirstFileW succeeded, so it initialised `data` and `handle`.
+    let data = unsafe { data.assume_init() };
+    unsafe { FindClose(handle) };
+    data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        && data.dwReserved0 == IO_REPARSE_TAG_APPEXECLINK
+}
+
+/// Process tree of a pane root and the calling CLI's ancestor chain, from one
+/// fresh snapshot (`pane exec`, design C5).
+// Unit tests substitute this with fake snapshots; only the server calls it.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn pane_exec_process_view(
+    child_pid: u32,
+    caller_pid: u32,
+) -> Option<super::PaneExecProcessView> {
+    let snapshot = ProcessSnapshot::new(snapshot_processes());
+    pane_exec_process_view_from_snapshot(child_pid, caller_pid, &snapshot)
+}
+
+fn pane_exec_process_view_from_snapshot(
+    child_pid: u32,
+    caller_pid: u32,
+    snapshot: &ProcessSnapshot,
+) -> Option<super::PaneExecProcessView> {
+    let root = snapshot.entry(child_pid)?;
+    let descendants = descendant_entries(child_pid, snapshot)
+        .into_iter()
+        .map(|entry| entry.pid)
+        .collect();
+    let mut caller_chain = Vec::new();
+    let mut current = caller_pid;
+    let mut visited = HashSet::new();
+    while current != 0 && visited.insert(current) {
+        let Some(entry) = snapshot.entry(current) else {
+            break;
+        };
+        caller_chain.push(current);
+        current = entry.parent_pid;
+    }
+    Some(super::PaneExecProcessView {
+        root_pid: child_pid,
+        root_name: root.name.clone(),
+        descendants,
+        caller_chain,
+    })
+}
+
 pub(crate) fn pane_custom_command_pty_builder_platform(
     command: &str,
 ) -> portable_pty::CommandBuilder {
@@ -1466,6 +1536,22 @@ fn pane_custom_command_pty_builder_with_comspec(
 ) -> portable_pty::CommandBuilder {
     let mut builder = portable_pty::CommandBuilder::new(raw_command_shell(comspec));
     builder.arg("/d");
+    builder.arg("/c");
+    builder.raw_arg(command);
+    builder
+}
+
+pub(crate) fn direct_cmd_pty_builder_platform(command: &str) -> portable_pty::CommandBuilder {
+    direct_cmd_pty_builder_with_comspec(command, std::env::var_os("ComSpec"))
+}
+
+/// `cmd /c` without `/d`: a batch file started by PowerShell runs the user's
+/// `AutoRun`, so a direct launch of it does too.
+fn direct_cmd_pty_builder_with_comspec(
+    command: &str,
+    comspec: Option<std::ffi::OsString>,
+) -> portable_pty::CommandBuilder {
+    let mut builder = portable_pty::CommandBuilder::new(raw_command_shell(comspec));
     builder.arg("/c");
     builder.raw_arg(command);
     builder
@@ -4291,6 +4377,19 @@ mod tests {
     }
 
     #[test]
+    fn direct_cmd_launch_keeps_autorun() {
+        let builder = super::direct_cmd_pty_builder_with_comspec(
+            r#""C:\tools\launcher.cmd" resume id-1"#,
+            Some(r"C:\Windows\System32\cmd.exe".into()),
+        );
+
+        assert_eq!(
+            argv_strings(builder.get_argv()),
+            [r"C:\Windows\System32\cmd.exe", "/c"]
+        );
+    }
+
+    #[test]
     fn custom_command_falls_back_when_comspec_is_empty() {
         let builder =
             super::pane_custom_command_pty_builder_with_comspec("echo hello", Some("".into()));
@@ -5526,6 +5625,30 @@ mod tests {
             name: name.to_string(),
             command,
         }
+    }
+
+    #[test]
+    fn pane_exec_view_allows_only_the_caller_chain_under_the_shell() {
+        // pwsh(10) -> cmd(11, launcher) -> herdr(12, caller); 20 is unrelated.
+        let mut entries = vec![
+            test_entry(10, 1, "pwsh.exe", &["pwsh"]),
+            test_entry(11, 10, "cmd.exe", &["cmd", "/c", "codex-alt.cmd"]),
+            test_entry(12, 11, "herdr.exe", &["herdr", "pane", "exec"]),
+            test_entry(20, 1, "other.exe", &["other"]),
+        ];
+        let snapshot = super::ProcessSnapshot::new(entries.clone());
+        let view = super::pane_exec_process_view_from_snapshot(10, 12, &snapshot).unwrap();
+        assert_eq!(view.root_name, "pwsh.exe");
+        // The chain stops at the first pid outside the snapshot.
+        assert_eq!(view.caller_chain, vec![12, 11, 10]);
+        assert!(view.shell_idle_except_caller());
+
+        // A second job under the shell makes it busy (S24).
+        entries.push(test_entry(13, 10, "node.exe", &["node"]));
+        let snapshot = super::ProcessSnapshot::new(entries);
+        let view = super::pane_exec_process_view_from_snapshot(10, 12, &snapshot).unwrap();
+        assert!(!view.shell_idle_except_caller());
+        assert!(super::pane_exec_process_view_from_snapshot(99, 12, &snapshot).is_none());
     }
 
     #[test]

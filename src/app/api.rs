@@ -206,6 +206,24 @@ impl App {
             return self.handle_api_worktree_remove_finished(*result);
         }
 
+        if let AppEvent::PaneWake {
+            pane_id,
+            generation,
+        } = ev
+        {
+            self.handle_pane_wake(pane_id, generation, Instant::now());
+            return Vec::new();
+        }
+
+        if let AppEvent::ShellProbeFinished(result) = ev {
+            self.handle_shell_probe_finished(result, Instant::now());
+            return Vec::new();
+        }
+
+        if let AppEvent::AgentProcessDetected { pane_id, .. } = &ev {
+            self.note_agent_process_detected(*pane_id);
+        }
+
         if let AppEvent::ReportedAgentShellReturned {
             pane_id,
             observed_at,
@@ -229,6 +247,13 @@ impl App {
                 .is_some_and(|popup| popup.pane_id == *pane_id)
             {
                 self.close_popup_pane();
+                return Vec::new();
+            }
+            if self.shell_on_demand.enabled
+                && !worktree_restore_failed
+                && self.shell_on_demand_exit_is_stale(*pane_id)
+            {
+                // A4: the exit of a runtime that was replaced in this pane.
                 return Vec::new();
             }
             if worktree_restore_failed {
@@ -261,6 +286,13 @@ impl App {
                         return worktree_restore_updates;
                     }
                 }
+                // A1: references of a launch whose agent never ran survive the
+                // exit publish, which clears them for the pre-seeded agent.
+                let kept_refs = self
+                    .shell_on_demand
+                    .enabled
+                    .then(|| self.capture_launch_refs(*pane_id, Instant::now()))
+                    .flatten();
                 let previous_toast = self.state.toast.clone();
                 if let Some(update) = self
                     .state
@@ -269,6 +301,12 @@ impl App {
                     self.sync_pane_detection_authority(*pane_id);
                     self.refresh_new_herdr_toast_context_for_update(&update, &previous_toast);
                     self.emit_pane_state_update(&update);
+                }
+                if let Some(kept_refs) = kept_refs {
+                    if self.finish_launch_exit(*pane_id, kept_refs, Instant::now()) {
+                        self.overlay_panes.remove(pane_id);
+                        return worktree_restore_updates;
+                    }
                 }
                 if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell
                     && self.respawn_shell_for_launch_pane(*pane_id, true)
@@ -603,6 +641,9 @@ impl App {
         pane_id: crate::layout::PaneId,
         focus_pane: bool,
     ) -> bool {
+        if self.shell_on_demand.enabled {
+            return self.respawn_dormant_for_launch_pane(pane_id, focus_pane);
+        }
         let Some((ws_idx, pane_state)) = self.find_pane(pane_id) else {
             return false;
         };
@@ -1216,6 +1257,12 @@ impl App {
             }
             Method::PaneReportMetadata(params) => {
                 return self.handle_pane_report_metadata(request.id, params);
+            }
+            Method::PaneExec(params) => {
+                return match self.pane_exec(params, std::time::Instant::now()) {
+                    Ok(()) => responses::encode_success(request.id, ResponseResult::Ok {}),
+                    Err(err) => responses::encode_error(request.id, err.code, err.message),
+                };
             }
             Method::PaneClearAgentAuthority(params) => {
                 return self.handle_pane_clear_agent_authority(request.id, params);

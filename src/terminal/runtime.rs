@@ -224,6 +224,102 @@ impl TerminalRuntime {
         .map(Self)
     }
 
+    // Wrapper mirrors pane runtime construction arguments.
+    #[allow(clippy::too_many_arguments)]
+    // Unit tests substitute process creation; only the server calls this.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn spawn_direct_launch(
+        pane_id: PaneId,
+        rows: u16,
+        cols: u16,
+        cwd: std::path::PathBuf,
+        launch: &crate::pane::DirectLaunchCommand,
+        base_env: Option<&[(String, String)]>,
+        launch_env: &crate::pane::PaneLaunchEnv,
+        initial_history_ansi: Option<&str>,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> std::io::Result<Self> {
+        crate::pane::PaneRuntime::spawn_direct_launch(
+            pane_id,
+            rows,
+            cols,
+            cwd,
+            launch,
+            base_env,
+            launch_env,
+            initial_history_ansi,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            events,
+            render_notify,
+            render_dirty,
+        )
+        .map(Self)
+    }
+
+    // Wrapper mirrors pane runtime construction arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn detached(
+        pane_id: PaneId,
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        history_ansi: Option<&str>,
+        notice: Option<String>,
+        events: mpsc::Sender<AppEvent>,
+    ) -> std::io::Result<Self> {
+        crate::pane::PaneRuntime::detached(
+            pane_id,
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            history_ansi,
+            notice,
+            events,
+        )
+        .map(Self)
+    }
+
+    pub(crate) fn is_detached(&self) -> bool {
+        self.0.is_detached()
+    }
+
+    pub(crate) fn detached_generation(&self) -> Option<u64> {
+        self.0.detached_generation()
+    }
+
+    pub(crate) fn detached_wake_pending(&self) -> bool {
+        self.0.detached_wake_pending()
+    }
+
+    pub(crate) fn detached_notice(&self) -> Option<String> {
+        self.0.detached_notice()
+    }
+
+    pub(crate) fn take_detached_input(&self) -> Vec<Bytes> {
+        self.0.take_detached_input()
+    }
+
+    pub(crate) fn fail_detached_wake(&self, notice: String) {
+        self.0.fail_detached_wake(notice);
+    }
+
+    /// True while the runtime's own child process has not exited. `None` for
+    /// runtimes without a wait handle (detached, imported, test runtimes).
+    pub(crate) fn child_running(&self) -> Option<bool> {
+        self.0.child_running()
+    }
+
     pub fn apply_host_terminal_theme(&self, theme: crate::terminal_theme::TerminalTheme) {
         self.0.apply_host_terminal_theme(theme);
     }
@@ -616,6 +712,20 @@ impl TerminalRuntime {
     pub(crate) fn content_seq(&self) -> u64 {
         self.0.content_seq()
     }
+
+    pub(crate) fn shell_prompt_seen(&self) -> bool {
+        self.0.shell_prompt_seen()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_report_prompt(&self, cwd: std::path::PathBuf) {
+        self.0.test_report_prompt(cwd);
+    }
+
+    /// Stop agent detection for a runtime that is being retired.
+    pub(crate) fn stop_detection(&mut self) {
+        self.0.stop_detection();
+    }
 }
 
 #[cfg(test)]
@@ -664,6 +774,12 @@ impl TerminalRuntime {
         let (runtime, rx) =
             crate::pane::PaneRuntime::test_with_channel_capacity(cols, rows, capacity);
         (Self(runtime), rx)
+    }
+
+    pub(crate) fn test_mark_child_running(
+        &mut self,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.0.test_mark_child_running()
     }
 
     pub(crate) fn test_with_screen_bytes(cols: u16, rows: u16, bytes: &[u8]) -> Self {

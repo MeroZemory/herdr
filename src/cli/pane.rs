@@ -3,7 +3,9 @@ pub(crate) mod bindings;
 use clap::ArgMatches;
 
 use super::projection::ParseError;
-use crate::api::schema::panes::{PaneMetadataProjection, PaneMoveProjection, PaneSwapProjection};
+use crate::api::schema::panes::{
+    PaneExecProjection, PaneMetadataProjection, PaneMoveProjection, PaneSwapProjection,
+};
 use crate::api::schema::{Method, PaneDirection, PaneMoveDestination};
 
 pub(crate) fn command() -> clap::Command {
@@ -36,6 +38,9 @@ pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
         }
         Err(ParseError::Clap(error)) => return super::print_clap_error(&error),
     };
+    if leaf.name == "exec" {
+        return send_pane_exec(&request);
+    }
     if matches!(leaf.output, bindings::Output::Quiet) {
         return super::send_ok_request(request.method);
     }
@@ -171,6 +176,109 @@ fn move_pane(matches: &ArgMatches) -> Result<Method, ParseError> {
     Ok(Method::PaneMove(params))
 }
 
+/// Same limit as the environment block the server reads from a process.
+const MAX_PANE_EXEC_ENVIRONMENT_BYTES: usize = 256 * 1024;
+
+/// Exit code of `pane exec` when the server refused and left the pane as it
+/// was. A launcher may run its program itself only on this code: on any other
+/// failure the program may already be running in the pane.
+pub(crate) const PANE_EXEC_REFUSED_EXIT_CODE: i32 = 3;
+/// How long `pane exec` keeps asking while the server's shell probe runs.
+const PANE_EXEC_PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const PANE_EXEC_PROBE_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
+fn pane_exec_error_code(response: &serde_json::Value) -> Option<&str> {
+    response.get("error")?.get("code")?.as_str()
+}
+
+/// Exit code for a `pane exec` reply: 0 on success,
+/// [`PANE_EXEC_REFUSED_EXIT_CODE`] for refusals that leave the pane unchanged,
+/// 1 otherwise.
+///
+/// Rejections that happen before the request is dispatched also leave the pane
+/// unchanged: a server without `pane.exec` (an official release, or the fork
+/// after a rollback) answers `invalid_request`, and a pane id the server does
+/// not know cannot have been touched. Mapping them to the refusal code lets an
+/// R3 launcher run its program itself instead of stopping.
+fn pane_exec_exit_code(response: &serde_json::Value) -> i32 {
+    if response.get("error").is_none() {
+        return 0;
+    }
+    match pane_exec_error_code(response) {
+        Some(
+            "pane_busy"
+            | "unsupported_program"
+            | "probe_pending"
+            | "caller_outside_pane"
+            | "unsupported"
+            | "spawn_failed"
+            | "invalid_request"
+            | "invalid_params"
+            | "unknown_method"
+            | "pane_not_found",
+        ) => PANE_EXEC_REFUSED_EXIT_CODE,
+        _ => 1,
+    }
+}
+
+fn send_pane_exec(request: &crate::api::schema::Request) -> std::io::Result<i32> {
+    let started = std::time::Instant::now();
+    loop {
+        let response = match super::send_request(request) {
+            Ok(response) => response,
+            // Nothing was sent: no server is running, or its protocol does not
+            // match. The pane is unchanged, so the caller may run the program.
+            Err(err) if super::server_not_running_was_reported(&err) => {
+                if let Some(response) = super::server_not_running_reported_response(&err) {
+                    if let Ok(text) = serde_json::to_string(response) {
+                        eprintln!("{text}");
+                    }
+                }
+                return Ok(PANE_EXEC_REFUSED_EXIT_CODE);
+            }
+            Err(err) if super::protocol_mismatch_was_reported(&err) => {
+                return Ok(PANE_EXEC_REFUSED_EXIT_CODE);
+            }
+            Err(err) => return Err(err),
+        };
+        if pane_exec_error_code(&response) == Some("probe_pending")
+            && started.elapsed() < PANE_EXEC_PROBE_WAIT
+        {
+            std::thread::sleep(PANE_EXEC_PROBE_RETRY);
+            continue;
+        }
+        let code = pane_exec_exit_code(&response);
+        if code != 0 {
+            eprintln!("{}", serde_json::to_string(&response).unwrap());
+        }
+        return Ok(code);
+    }
+}
+
+fn exec(matches: &ArgMatches) -> Result<Method, ParseError> {
+    let mut params = PaneExecProjection::from_matches(matches)?;
+    params.caller_pid = Some(std::process::id());
+    if params.inherit_env {
+        let env: std::collections::HashMap<String, String> = std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect();
+        let size: usize = env
+            .iter()
+            .map(|(key, value)| key.len() + value.len() + 2)
+            .sum();
+        if size > MAX_PANE_EXEC_ENVIRONMENT_BYTES {
+            return Err(ParseError::Usage(
+                "environment is larger than 256 KiB; run pane exec without --inherit-env".into(),
+            ));
+        }
+        params.env = Some(env);
+        params.cwd = std::env::current_dir()
+            .ok()
+            .map(|cwd| cwd.display().to_string());
+    }
+    Ok(Method::PaneExec(params))
+}
+
 fn metadata(matches: &ArgMatches) -> Result<Method, ParseError> {
     let mut params = PaneMetadataProjection::from_matches(matches)?;
     params.source = source(params.source)?;
@@ -204,6 +312,33 @@ mod tests {
     use crate::api::schema::{
         OutputMatch, PaneRightClickTarget, PaneZoomMode, ReadFormat, ReadSource, SplitDirection,
     };
+
+    #[test]
+    fn pane_exec_refusals_have_their_own_exit_code() {
+        let refused = |code: &str| serde_json::json!({"error": {"code": code, "message": "x"}});
+        assert_eq!(pane_exec_exit_code(&serde_json::json!({"result": {}})), 0);
+        for code in [
+            "pane_busy",
+            "unsupported_program",
+            "probe_pending",
+            "caller_outside_pane",
+            "unsupported",
+            "spawn_failed",
+            // An official or rolled-back server has no `pane.exec`.
+            "invalid_request",
+            "invalid_params",
+            "unknown_method",
+            "pane_not_found",
+        ] {
+            assert_eq!(
+                pane_exec_exit_code(&refused(code)),
+                PANE_EXEC_REFUSED_EXIT_CODE,
+                "{code}"
+            );
+        }
+        assert_eq!(pane_exec_exit_code(&refused("server_error")), 1);
+        assert_eq!(pane_exec_exit_code(&refused("timeout")), 1);
+    }
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
@@ -397,6 +532,13 @@ mod tests {
                 "cli:request",
                 "pane.report_agent_session",
                 json!({"pane_id": "pane", "source": "hook", "agent": "a"}),
+            ),
+            (
+                "exec",
+                vec!["pane", "--", "codex-alt", "resume", "id"],
+                "cli:request",
+                "pane.exec",
+                json!({"pane_id": "pane", "argv": ["codex-alt", "resume", "id"], "inherit_env": false, "caller_pid": std::process::id()}),
             ),
             (
                 "release-agent",

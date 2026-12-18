@@ -29,6 +29,7 @@ mod input;
 mod integration;
 mod ipc;
 mod kitty_graphics;
+mod launch_resolve;
 mod layout;
 mod logging;
 mod metadata_tokens;

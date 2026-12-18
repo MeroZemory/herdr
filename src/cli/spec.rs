@@ -272,6 +272,11 @@ fn session_command() -> Command {
                 .arg(required("name", "NAME"))
                 .arg(json_flag()),
         )
+        .subcommand(
+            Command::new("restore-plan")
+                .about("Show what the next restore does for each saved pane")
+                .arg(json_flag()),
+        )
 }
 
 fn integration_command() -> Command {

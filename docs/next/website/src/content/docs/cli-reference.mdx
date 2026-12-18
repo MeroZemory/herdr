@@ -152,6 +152,21 @@ herdr session delete <name> [--json]
 
 Use `default` as the session name when you need to stop the default session explicitly.
 
+Preview what the next restore does (Windows, `[experimental] shell_on_demand`):
+
+```bash
+herdr [--session <name>] session restore-plan [--json]
+```
+
+`session restore-plan` is an offline dry run. It reads the saved snapshot and
+config, asks the configured shell once which program each saved launch names,
+and prints one row per pane with the same classification the real restore
+uses: `dormant`, `direct-exe`, `direct-cmd`, `via-shell (<reason>)`, or
+`unavailable (<reason>)`, plus the program path, argv, cwd, agent, and session
+id. It starts no server and writes nothing. With `default_shell = cmd.exe` it
+searches the `PATH` a pane shell would get (registry environment values over
+the process environment), not the `PATH` of the shell you run it from.
+
 ## Workspaces
 
 ```bash
@@ -269,6 +284,42 @@ aliases for `ctrl+c`.
 `esc` is the canonical spelling; `escape` is also accepted.
 
 `pane run` honors live bracketed-paste mode and submits text plus Enter atomically. Prefer it over `send-text` plus `send-keys Enter` for commands; the separate send operations remain low-level and non-submitting.
+
+Replace a pane's shell with a program (Windows, `[experimental] shell_on_demand`):
+
+```bash
+herdr pane exec <pane_id> [--inherit-env] -- <argv...>
+```
+
+`pane exec` makes `argv` the pane's root process, with no shell in between.
+When the program exits, the pane becomes dormant again and a new shell starts
+on the next key. It works on a dormant pane, and on a pane whose shell runs
+nothing except the calling `herdr pane exec` itself. The command must run from
+inside that pane's shell when the pane has one: otherwise it is refused with
+`caller_outside_pane`. A pane running anything else is refused with
+`pane_busy`, and a refused request leaves the pane exactly as it was.
+
+The program is resolved the way the configured shell would resolve it. Only
+`.exe`, `.com`, `.cmd`, and `.bat` programs start; a PowerShell script,
+function, or alias is refused with `unsupported_program`. When the shell has
+not been asked yet, the server replies `probe_pending` and the CLI retries for
+up to 20 seconds. `--inherit-env` starts the program with the caller's
+environment and cwd instead of the pane shell's; resolution is unchanged.
+
+Exit codes: `0` when the program started, `3` when the server refused and left
+the pane unchanged (`pane_busy`, `unsupported_program`, `probe_pending` after
+retries, `caller_outside_pane`, `unsupported`, `spawn_failed`), and `1` for
+other errors. A launcher script should run the program itself only on exit
+code `3`, for example in a `.cmd` file:
+
+```bat
+herdr pane exec "%HERDR_PANE_ID%" -- C:\path\program.exe %*
+if errorlevel 3 if not errorlevel 4 (C:\path\program.exe %*)
+exit /b
+```
+
+On other platforms, or with the flag off, `pane exec` is refused with
+`unsupported`.
 
 Report agent state from custom hooks:
 

@@ -11,10 +11,12 @@ mod snapshot;
 mod writer;
 
 pub use self::io::{clear_history, load, load_history};
-pub use self::restore::restore;
-pub(crate) use self::restore::restored_worktree_space_membership;
+pub use self::restore::restore_with_shell_on_demand;
 #[cfg(unix)]
 pub use self::restore::{handoff_pane_aliases, restore_handoff};
+pub(crate) use self::restore::{
+    restore_plan_preview, restored_worktree_space_membership, RestorePlanEntry, RestorePlanKind,
+};
 pub use self::snapshot::{
     capture, capture_history, DirectionSnapshot, LayoutSnapshot, SessionHistorySnapshot,
     SessionSnapshot, TabSnapshot, WorkspaceSnapshot,

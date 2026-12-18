@@ -103,7 +103,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.exec`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -163,6 +163,22 @@ when the application requests terminal mouse reporting; otherwise Herdr falls
 back to its pane menu. Right-clicking the pane frame always opens Herdr's menu.
 `pane.split` accepts the same optional `right_click` value for the newly created
 pane.
+
+`pane.exec` (Windows, `[experimental] shell_on_demand`) makes `argv` the
+pane's root process; when it exits the pane becomes dormant. It applies to a
+dormant pane, or to a pane whose shell runs nothing except the caller named by
+`caller_pid`. A request without `caller_pid`, or from a process outside the
+pane, cannot replace a shell and gets `caller_outside_pane`. Other error codes
+are `pane_busy`, `unsupported_program` (not an `.exe`, `.com`, `.cmd`, or
+`.bat` as the configured shell resolves it), `probe_pending` (the shell is
+being asked; retry), `spawn_failed`, and `unsupported` (other platforms or the
+flag off). Every refusal leaves the pane unchanged. With `inherit_env`, the
+optional `env` map and `cwd` replace the pane shell's environment and cwd for
+the new program.
+
+```json
+{"id":"req_exec","method":"pane.exec","params":{"pane_id":"w1:p1","argv":["codex","resume","<id>"],"caller_pid":4242}}
+```
 
 `PaneInfo` includes `scroll` when terminal scroll metrics are available:
 

@@ -22,6 +22,7 @@ mod ids;
 mod popup;
 mod runtime;
 mod session;
+pub(crate) mod shell_on_demand;
 pub mod state;
 mod tab_bar_status;
 mod terminal_targets;
@@ -141,6 +142,7 @@ pub struct App {
     pub(crate) agent_metadata_deadline: Option<Instant>,
     pub(crate) pending_agent_resume_deadline: Option<Instant>,
     pub(crate) pending_host_appearance_deadline: Option<Instant>,
+    pub(crate) shell_on_demand: shell_on_demand::ShellOnDemand,
     pane_host_appearance: Option<crate::terminal_theme::HostAppearance>,
     startup_per_agent_delay: Duration,
     next_agent_resume_at: Option<Instant>,
@@ -407,6 +409,12 @@ impl App {
     ) -> std::io::Result<Self> {
         let prefix_keys = config.prefix_keys();
         crate::kitty_graphics::set_enabled(config.kitty_graphics_enabled());
+        // Unit tests construct apps with the default config; they opt in to
+        // shell on demand explicitly so upstream behaviour stays their baseline.
+        let shell_on_demand = !cfg!(test)
+            && crate::launch_resolve::shell_on_demand_from_config(
+                config.experimental.shell_on_demand,
+            );
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(crate::render_signal::RenderSignal::new());
@@ -441,7 +449,7 @@ impl App {
                 .pane_history
                 .then(crate::persist::load_history)
                 .flatten();
-            let (ws, terminals, terminal_runtimes) = crate::persist::restore(
+            let (ws, terminals, terminal_runtimes) = crate::persist::restore_with_shell_on_demand(
                 &snap,
                 history.as_ref(),
                 24,
@@ -450,6 +458,7 @@ impl App {
                 &config.terminal.default_shell,
                 config.terminal.shell_mode,
                 config.session.resume_agents_on_restore,
+                shell_on_demand,
                 event_tx.clone(),
                 render_notify.clone(),
                 render_dirty.clone(),
@@ -665,6 +674,7 @@ impl App {
             agent_metadata_deadline: None,
             pending_agent_resume_deadline: None,
             pending_host_appearance_deadline: None,
+            shell_on_demand: shell_on_demand::ShellOnDemand::new(shell_on_demand),
             pane_host_appearance: None,
             startup_per_agent_delay: Duration::from_millis(
                 config.session.startup_per_agent_delay_ms.into(),
@@ -970,6 +980,12 @@ impl App {
             self.state.cjk_ime_cursor_shape =
                 config.experimental.cjk_ime_cursor_shape.to_decscusr();
             self.persist_pane_history = config.experimental.pane_history;
+            self.shell_on_demand.reload(
+                !cfg!(test)
+                    && crate::launch_resolve::shell_on_demand_from_config(
+                        config.experimental.shell_on_demand,
+                    ),
+            );
             if !self.persist_pane_history {
                 crate::persist::clear_history();
             }

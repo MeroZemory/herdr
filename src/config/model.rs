@@ -1117,6 +1117,11 @@ pub struct ExperimentalConfig {
     /// elsewhere and a best-effort no-op if the switch fails.
     /// Default: false.
     pub switch_ascii_input_source_in_prefix: bool,
+    /// Windows only: start a pane's shell on its first input instead of
+    /// eagerly, and start resumed agents and `agent start` launches directly
+    /// when the configured shell would run the same program. Ignored on other
+    /// targets. Default: true on Windows.
+    pub shell_on_demand: Option<bool>,
 }
 
 impl Default for KeysConfig {

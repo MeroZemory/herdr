@@ -83,6 +83,11 @@ pub enum AppEvent {
     },
     /// A worktree-removal runtime could not be restored normally.
     WorktreeRuntimeRestoreFailed { pane_id: PaneId, operation_id: u64 },
+    /// A dormant pane accepted its first input; start its shell (shell on demand).
+    /// `generation` names the detached runtime that requested it.
+    PaneWake { pane_id: PaneId, generation: u64 },
+    /// The configured shell answered a launch-resolution probe.
+    ShellProbeFinished(crate::launch_resolve::ShellProbeResult),
     /// Process detection identified an agent before its screen state was confirmed.
     AgentProcessDetected {
         pane_id: PaneId,

@@ -1396,6 +1396,8 @@ impl AppState {
                 Vec::new()
             }
             AppEvent::WorktreeRuntimeRestoreFailed { .. } => Vec::new(),
+            // Shell-on-demand events are handled by the app before this point.
+            AppEvent::PaneWake { .. } | AppEvent::ShellProbeFinished(_) => Vec::new(),
             AppEvent::UpdateReady {
                 version,
                 install_command,

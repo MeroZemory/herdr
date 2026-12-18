@@ -259,6 +259,20 @@ pub(crate) fn pane_custom_command_pty_builder(command: &str) -> portable_pty::Co
     pane_custom_command_pty_builder_platform(command)
 }
 
+/// Builder for a direct `.cmd` launch (shell on demand). On Windows it omits
+/// `/d`, so the user's cmd `AutoRun` runs as it does when PowerShell starts
+/// the same batch file. Elsewhere it is the custom-command builder.
+pub(crate) fn direct_cmd_pty_builder(command: &str) -> portable_pty::CommandBuilder {
+    #[cfg(windows)]
+    {
+        direct_cmd_pty_builder_platform(command)
+    }
+    #[cfg(not(windows))]
+    {
+        pane_custom_command_pty_builder_platform(command)
+    }
+}
+
 pub(crate) fn apply_pane_runtime_marker(command: &mut portable_pty::CommandBuilder) {
     apply_pane_runtime_marker_platform(command);
 }
@@ -688,6 +702,60 @@ pub(crate) fn quote_windows_command_line_arg(value: &str) -> String {
     quoted.push_str(&"\\".repeat(backslashes * 2));
     quoted.push('"');
     quoted
+}
+
+/// Run the configured pane shell once without a PTY or window and return its
+/// stdout (shell-on-demand launch resolution). Windows only.
+#[cfg(not(windows))]
+pub(crate) fn run_shell_probe(
+    _shell: &str,
+    _encoded_script: &str,
+    _env: &[(String, String)],
+    _timeout: std::time::Duration,
+) -> Result<String, String> {
+    Err("the shell probe is only supported on Windows".into())
+}
+
+/// What `pane exec` needs to know about a pane's process tree (design C5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PaneExecProcessView {
+    pub(crate) root_pid: u32,
+    pub(crate) root_name: String,
+    pub(crate) descendants: Vec<u32>,
+    /// The calling process and its ancestors, nearest first.
+    pub(crate) caller_chain: Vec<u32>,
+}
+
+impl PaneExecProcessView {
+    /// The caller runs inside this pane's own process tree (B1): only then may
+    /// `pane exec` replace the pane's shell.
+    pub(crate) fn caller_inside(&self) -> bool {
+        self.root_pid != 0 && self.caller_chain.contains(&self.root_pid)
+    }
+
+    /// "Idle except for the caller": the caller runs inside the pane, the root
+    /// is a shell and every process under it is the caller or one of the
+    /// caller's ancestors.
+    pub(crate) fn shell_idle_except_caller(&self) -> bool {
+        self.caller_inside()
+            && is_pane_shell_process_name(&self.root_name)
+            && self
+                .descendants
+                .iter()
+                .all(|pid| self.caller_chain.contains(pid))
+    }
+}
+
+/// Pane process tree for `pane exec`. Windows only; elsewhere `pane exec` is
+/// refused before this is asked.
+#[cfg(not(windows))]
+// Unit tests substitute fake snapshots; only the server calls it.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn pane_exec_process_view(
+    _child_pid: u32,
+    _caller_pid: u32,
+) -> Option<PaneExecProcessView> {
+    None
 }
 
 pub(crate) fn is_pane_shell_process_name(name: &str) -> bool {

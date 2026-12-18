@@ -222,6 +222,18 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
     }
 }
 
+/// The environment a pane shell starts with (terminal and launch variables
+/// over the server's own), as name/value pairs. Used by the shell-on-demand
+/// probe so profile conditions behave as in a pane.
+pub(crate) fn pane_shell_environment(launch_env: &PaneLaunchEnv) -> Vec<(String, String)> {
+    let mut cmd = CommandBuilder::new("pane-shell");
+    apply_pane_terminal_env(&mut cmd);
+    apply_pane_launch_env(&mut cmd, launch_env);
+    cmd.iter_full_env_as_str()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PendingAgentRelease {
     agent: Agent,
@@ -1582,6 +1594,8 @@ pub struct PaneRuntime {
 
 enum PaneRuntimeIo {
     Actor(PtyIoActorHandle),
+    /// A pane without a process: input is queued until a shell starts.
+    Detached(DetachedIo),
     #[cfg(test)]
     TestChannel {
         sender: mpsc::Sender<Bytes>,
@@ -1593,6 +1607,7 @@ impl PaneRuntimeIo {
     fn shutdown(&self) {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.shutdown(),
+            PaneRuntimeIo::Detached(_) => {}
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => {}
         }
@@ -1602,6 +1617,7 @@ impl PaneRuntimeIo {
     fn duplicate_handoff_fd(&self) -> std::io::Result<std::os::fd::RawFd> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.duplicate_for_handoff(),
+            PaneRuntimeIo::Detached(_) => Err(std::io::Error::other("detached pane has no PTY")),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => {
                 Err(std::io::Error::other("test runtime has no PTY master fd"))
@@ -1613,6 +1629,7 @@ impl PaneRuntimeIo {
     fn foreground_process_group_id(&self) -> Option<u32> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.foreground_process_group_id(),
+            PaneRuntimeIo::Detached(_) => None,
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => None,
         }
@@ -1622,6 +1639,7 @@ impl PaneRuntimeIo {
     fn begin_handoff(&self, timeout: std::time::Duration) -> std::io::Result<()> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.begin_handoff(timeout),
+            PaneRuntimeIo::Detached(_) => Ok(()),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => Ok(()),
         }
@@ -1637,6 +1655,7 @@ impl PaneRuntimeIo {
                     actor.rollback_handoff()
                 }
             }
+            PaneRuntimeIo::Detached(_) => Ok(()),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => Ok(()),
         }
@@ -1646,6 +1665,7 @@ impl PaneRuntimeIo {
     fn release_after_commit(&self) -> std::io::Result<()> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.release_after_commit(),
+            PaneRuntimeIo::Detached(_) => Ok(()),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => Ok(()),
         }
@@ -1669,6 +1689,8 @@ impl PaneRuntimeIo {
                     terminal_responses,
                 );
             }
+            // Only the emulator is resized; a started shell reads the size back.
+            PaneRuntimeIo::Detached(_) => {}
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { resize_tx, .. } => {
                 let _ = resize_tx.send((rows, cols, cell_width_px, cell_height_px));
@@ -1688,6 +1710,7 @@ impl PaneRuntimeIo {
             PaneRuntimeIo::Actor(actor) => {
                 actor.nudge_child_redraw_after_handoff(rows, cols, cell_width_px, cell_height_px);
             }
+            PaneRuntimeIo::Detached(_) => {}
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => {}
         }
@@ -1696,6 +1719,7 @@ impl PaneRuntimeIo {
     fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.try_write_user_input(bytes),
+            PaneRuntimeIo::Detached(detached) => detached.accept(bytes),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
         }
@@ -1704,6 +1728,10 @@ impl PaneRuntimeIo {
     fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.write_terminal_response(response),
+            // No process reads terminal query responses; never a wake trigger.
+            PaneRuntimeIo::Detached(_) => {
+                let _ = response();
+            }
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => {
                 if let Some(bytes) = response() {
@@ -1730,6 +1758,18 @@ impl PaneRuntimeIo {
                     actor.queue_user_input_submission(text, enter, delay)
                 }
             }
+            PaneRuntimeIo::Detached(detached) => {
+                let _ = (delay, deadline);
+                let mut submission = Vec::with_capacity(text.len() + enter.len());
+                submission.extend_from_slice(&text);
+                submission.extend_from_slice(&enter);
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                let result = detached
+                    .accept(Bytes::from(submission))
+                    .map_err(std::io::Error::other);
+                let _ = reply_tx.send(result);
+                Ok(reply_rx)
+            }
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { sender, .. } => {
                 let _ = deadline;
@@ -1746,6 +1786,111 @@ impl PaneRuntimeIo {
                     let _ = reply_tx.send(result);
                 });
                 Ok(reply_rx)
+            }
+        }
+    }
+}
+
+/// What a direct launch starts: a program with arguments, or a
+/// `%ComSpec% /d /c` command line for a batch launcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DirectLaunchCommand {
+    Argv(Vec<String>),
+    CommandLine(String),
+}
+
+static NEXT_DETACHED_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Input modes a dormant pane resets after seeding its history, so that its
+/// encoded input equals what a just-started shell receives and no mouse,
+/// focus or color-scheme report can reach the wake queue (A7).
+const DETACHED_INPUT_MODE_RESET: &str = concat!(
+    "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l",
+    "\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l",
+    "\x1b[?1004l\x1b[?2004l\x1b[?2031l\x1b[?2026l",
+    "\x1b[?1l\x1b>\x1b[>4m\x1b[=0;1u",
+);
+
+/// Process-less pane I/O for shell on demand. The first accepted input
+/// requests one `PaneWake`; later input queues behind it until the server
+/// starts the shell, which receives the queue in order.
+pub(crate) struct DetachedIo {
+    pane_id: PaneId,
+    generation: u64,
+    events: mpsc::Sender<AppEvent>,
+    state: Mutex<DetachedInputState>,
+}
+
+#[derive(Default)]
+struct DetachedInputState {
+    queued: Vec<Bytes>,
+    queued_len: usize,
+    wake_requested: bool,
+    notice: Option<String>,
+}
+
+impl DetachedIo {
+    fn new(pane_id: PaneId, events: mpsc::Sender<AppEvent>, notice: Option<String>) -> Self {
+        Self {
+            pane_id,
+            generation: NEXT_DETACHED_GENERATION.fetch_add(1, Ordering::Relaxed),
+            events,
+            state: Mutex::new(DetachedInputState {
+                notice,
+                ..DetachedInputState::default()
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DetachedInputState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn accept(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.lock();
+        if state.queued_len + bytes.len() > crate::launch_resolve::MAX_DETACHED_INPUT_BYTES {
+            return Err(mpsc::error::TrySendError::Full(bytes));
+        }
+        state.queued_len += bytes.len();
+        state.queued.push(bytes);
+        let first = !state.wake_requested;
+        state.wake_requested = true;
+        drop(state);
+        if first {
+            self.request_wake();
+        }
+        Ok(())
+    }
+
+    fn validate(&self, len: usize) -> std::io::Result<()> {
+        if self.lock().queued_len + len > crate::launch_resolve::MAX_DETACHED_INPUT_BYTES {
+            return Err(std::io::Error::other("pane input queue is full"));
+        }
+        Ok(())
+    }
+
+    fn request_wake(&self) {
+        let event = AppEvent::PaneWake {
+            pane_id: self.pane_id,
+            generation: self.generation,
+        };
+        // The wake must not be dropped when the event channel is busy.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let events = self.events.clone();
+                handle.spawn(async move {
+                    let _ = events.send(event).await;
+                });
+            }
+            Err(_) => {
+                if let Err(err) = self.events.try_send(event) {
+                    warn!(pane = self.pane_id.raw(), err = %err, "failed to request pane wake");
+                }
             }
         }
     }
@@ -1882,7 +2027,9 @@ fn truncate_handoff_history(history: String, max_bytes: usize) -> String {
     history[start..].to_owned()
 }
 
-fn pane_shell(configured_shell: &str) -> String {
+/// The shell a pane starts for `configured_shell` (empty means the platform
+/// default).
+pub(crate) fn pane_shell(configured_shell: &str) -> String {
     pane_shell_from(configured_shell, std::env::var("SHELL").ok())
 }
 
@@ -1923,7 +2070,9 @@ fn default_windows_pane_shell(path: Option<std::ffi::OsString>) -> String {
         .flat_map(std::env::split_paths)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("pwsh.exe"))
-        .find(|candidate| is_windows_executable_file(candidate))
+        .find(|candidate| {
+            is_windows_executable_file(candidate) || is_launchable_app_execution_alias(candidate)
+        })
         .and_then(|path| path.into_os_string().into_string().ok())
         .unwrap_or_else(|| "powershell.exe".into())
 }
@@ -1941,6 +2090,32 @@ fn default_windows_pane_shell(path: Option<std::ffi::OsString>) -> String {
 #[cfg(any(windows, test))]
 fn is_windows_executable_file(path: &std::path::Path) -> bool {
     is_windows_executable_file_for_host(path, windows_host_native_machine())
+}
+
+/// The Microsoft Store `pwsh.exe` is an app-execution alias: opening it fails
+/// with `ERROR_CANT_ACCESS_FILE` (1920), so the PE check above rejects it, but
+/// `CreateProcessW` launches it by path. Accept exactly that case.
+#[cfg(any(windows, test))]
+fn is_launchable_app_execution_alias(path: &std::path::Path) -> bool {
+    let open_error = std::fs::File::open(path)
+        .err()
+        .and_then(|err| err.raw_os_error());
+    app_execution_alias_accepted(open_error, || {
+        #[cfg(windows)]
+        {
+            crate::platform::is_app_execution_alias(path)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+#[cfg(any(windows, test))]
+fn app_execution_alias_accepted(open_error: Option<i32>, is_alias: impl FnOnce() -> bool) -> bool {
+    const ERROR_CANT_ACCESS_FILE: i32 = 1920;
+    open_error == Some(ERROR_CANT_ACCESS_FILE) && is_alias()
 }
 
 /// Native processor architecture of the host. Non-Windows builds only reach
@@ -2290,6 +2465,27 @@ fn publish_reported_cwd(
 }
 
 impl PaneRuntime {
+    /// Whether the shell's prompt hook has reported a cwd (OSC 9;9). Only the
+    /// prompt sends it, so terminal setup output from ConPTY never sets it.
+    pub(crate) fn shell_prompt_seen(&self) -> bool {
+        self.reported_cwd
+            .lock()
+            .map(|cwd| cwd.is_some())
+            .unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_report_prompt(&self, cwd: std::path::PathBuf) {
+        *self.reported_cwd.lock().unwrap() = Some(cwd);
+    }
+
+    /// Abort the detection task; the process keeps running.
+    pub(crate) fn stop_detection(&mut self) {
+        if let Some(handle) = self.detect_handle.take() {
+            handle.abort();
+        }
+    }
+
     pub fn shutdown(mut self) {
         if let Some(handle) = self.detect_handle.take() {
             handle.abort();
@@ -2561,6 +2757,202 @@ impl PaneRuntime {
             SpawnInitialState::default(),
             agent_detection,
         )
+    }
+
+    /// Start a program as the pane's root process (shell on demand). The
+    /// environment is `base_env` when given (what the configured shell's profile
+    /// produced), then the pane terminal and launch environment, then
+    /// `HERDR_PANE_DIRECT=1` so a launcher can tell it is not under a shell.
+    // Runtime construction threads geometry, launch, host context and history together.
+    #[allow(clippy::too_many_arguments)]
+    // Unit tests substitute process creation; only the server calls this.
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn spawn_direct_launch(
+        pane_id: PaneId,
+        rows: u16,
+        cols: u16,
+        cwd: std::path::PathBuf,
+        launch: &DirectLaunchCommand,
+        base_env: Option<&[(String, String)]>,
+        launch_env: &PaneLaunchEnv,
+        initial_history_ansi: Option<&str>,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        events: mpsc::Sender<AppEvent>,
+        render_notify: Arc<Notify>,
+        render_dirty: Arc<RenderSignal>,
+    ) -> std::io::Result<Self> {
+        let mut cmd = match launch {
+            DirectLaunchCommand::Argv(argv) => {
+                let Some((program, args)) = argv.split_first() else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "argv must not be empty",
+                    ));
+                };
+                let mut cmd = CommandBuilder::new(program);
+                for arg in args {
+                    cmd.arg(arg);
+                }
+                cmd
+            }
+            DirectLaunchCommand::CommandLine(command) => {
+                crate::platform::direct_cmd_pty_builder(command)
+            }
+        };
+        if let Some(base_env) = base_env {
+            cmd.env_clear();
+            for (key, value) in base_env {
+                cmd.env(key, value);
+            }
+        }
+        cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
+        apply_pane_terminal_env(&mut cmd);
+        apply_pane_launch_env(&mut cmd, launch_env);
+        cmd.env(crate::launch_resolve::HERDR_PANE_DIRECT_ENV_VAR, "1");
+        Self::spawn_command_builder(
+            pane_id,
+            rows,
+            cols,
+            scrollback_limit_bytes,
+            host_terminal_theme,
+            host_terminal_appearance,
+            events,
+            render_notify,
+            render_dirty,
+            cmd,
+            "failed to spawn direct launch",
+            SpawnInitialState {
+                detected_agent: None,
+                history_ansi: initial_history_ansi,
+                windows_powershell_prompt_cwd_reporting: false,
+            },
+            AgentDetection::Enabled,
+        )
+    }
+
+    /// A pane runtime with a terminal emulator and no process (shell on
+    /// demand). It shows `history_ansi`, answers reads, scrollback and resize,
+    /// and requests a `PaneWake` on its first accepted input.
+    // Runtime construction threads geometry, host context and history together.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn detached(
+        pane_id: PaneId,
+        rows: u16,
+        cols: u16,
+        scrollback_limit_bytes: usize,
+        host_terminal_theme: crate::terminal_theme::TerminalTheme,
+        host_terminal_appearance: Option<crate::terminal_theme::HostAppearance>,
+        history_ansi: Option<&str>,
+        notice: Option<String>,
+        events: mpsc::Sender<AppEvent>,
+    ) -> std::io::Result<Self> {
+        let rows = rows.max(MIN_PANE_ROWS);
+        let cols = cols.max(MIN_PANE_COLS);
+        let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
+        let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        if crate::kitty_graphics::is_enabled() {
+            terminal
+                .enable_kitty_graphics()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+        let pane_terminal = GhosttyPaneTerminal::new(terminal, response_tx)?;
+        pane_terminal.apply_host_terminal_theme(host_terminal_theme);
+        let _ = pane_terminal.apply_host_terminal_appearance(host_terminal_appearance);
+        if let Some(ansi) = history_ansi {
+            pane_terminal.seed_history_ansi(ansi);
+        }
+        if pane_terminal.alternate_screen_active() {
+            pane_terminal.seed_history_ansi("\x1b[?1049l");
+        }
+        pane_terminal.seed_history_ansi(DETACHED_INPUT_MODE_RESET);
+        let terminal = Arc::new(PaneTerminal::new(pane_terminal));
+        let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
+        Ok(Self {
+            pane_id,
+            terminal,
+            io: PaneRuntimeIo::Detached(DetachedIo::new(pane_id, events, notice)),
+            current_size: Cell::new((rows, cols, 0, 0)),
+            child_pid: Arc::new(AtomicU32::new(0)),
+            reported_cwd: Arc::new(Mutex::new(None)),
+            persistence_cwd: Mutex::new(None),
+            // No process: persistence falls back to the pane's saved cwd.
+            cwd_process_exited: Arc::new(AtomicBool::new(true)),
+            child_wait_completed: None,
+            kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
+            content_seq: Arc::new(AtomicU64::new(0)),
+            content_write_lock: Arc::new(Mutex::new(())),
+            detection_content_seq: Arc::new(AtomicU64::new(0)),
+            detection_authority: Arc::new(AtomicU8::new(DetectionAuthority::Process as u8)),
+            self_reported_agent_active: Arc::new(AtomicBool::new(false)),
+            detect_reset_notify: Arc::new(Notify::new()),
+            pending_release: Arc::new(Mutex::new(None)),
+            preserve_processes_on_drop: true,
+            compression,
+            detect_handle: None,
+        })
+    }
+
+    pub(crate) fn child_running(&self) -> Option<bool> {
+        self.child_wait_completed
+            .as_ref()
+            .map(|completed| !completed.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn is_detached(&self) -> bool {
+        matches!(self.io, PaneRuntimeIo::Detached(_))
+    }
+
+    /// Identity of a detached runtime, carried by its `PaneWake` (A6).
+    pub(crate) fn detached_generation(&self) -> Option<u64> {
+        match &self.io {
+            PaneRuntimeIo::Detached(detached) => Some(detached.generation),
+            _ => None,
+        }
+    }
+
+    /// True while a wake was requested or input is queued (A5).
+    pub(crate) fn detached_wake_pending(&self) -> bool {
+        match &self.io {
+            PaneRuntimeIo::Detached(detached) => {
+                let state = detached.lock();
+                state.wake_requested || state.queued_len > 0
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn detached_notice(&self) -> Option<String> {
+        match &self.io {
+            PaneRuntimeIo::Detached(detached) => detached.lock().notice.clone(),
+            _ => None,
+        }
+    }
+
+    /// Take the queued input of a detached runtime, in acceptance order.
+    pub(crate) fn take_detached_input(&self) -> Vec<Bytes> {
+        match &self.io {
+            PaneRuntimeIo::Detached(detached) => {
+                let mut state = detached.lock();
+                state.queued_len = 0;
+                std::mem::take(&mut state.queued)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A failed start discards the queued input (never replayed later) and
+    /// re-arms the wake for the next input (I7).
+    pub(crate) fn fail_detached_wake(&self, notice: String) {
+        if let PaneRuntimeIo::Detached(detached) = &self.io {
+            let mut state = detached.lock();
+            state.queued.clear();
+            state.queued_len = 0;
+            state.wake_requested = false;
+            state.notice = Some(notice);
+        }
     }
 
     #[cfg(unix)]
@@ -3777,6 +4169,7 @@ impl PaneRuntime {
                 let _ = bytes;
                 Ok(())
             }
+            PaneRuntimeIo::Detached(detached) => detached.validate(bytes.len()),
             #[cfg(test)]
             PaneRuntimeIo::TestChannel { .. } => Ok(()),
         }
@@ -3809,7 +4202,8 @@ impl PaneRuntime {
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {
-        if !self.focus_reporting_enabled() {
+        // Focus never starts a dormant pane's shell (A7).
+        if self.is_detached() || !self.focus_reporting_enabled() {
             return false;
         }
 
@@ -4010,6 +4404,13 @@ impl PaneRuntime {
 
     pub(crate) fn test_with_screen_bytes(cols: u16, rows: u16, bytes: &[u8]) -> Self {
         Self::test_with_scrollback_bytes(cols, rows, 0, bytes)
+    }
+
+    /// Make the runtime report a child that is still running.
+    pub(crate) fn test_mark_child_running(&mut self) -> Arc<AtomicBool> {
+        let completed = Arc::new(AtomicBool::new(false));
+        self.child_wait_completed = Some(completed.clone());
+        completed
     }
 
     #[cfg(unix)]
@@ -4783,6 +5184,96 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
         assert_eq!(resolved, expected);
+    }
+
+    /// Design 13.1 item 13, opt-in: a `DirectCmd` launch of a batch file runs
+    /// under `cmd.exe` with no PowerShell, keeps its arguments and exits.
+    /// Starts one process tree. Run with
+    /// `HERDR_TEST_REAL_SHELL=1 cargo test --bin herdr real_direct_cmd -- --ignored --test-threads=1`.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "starts a real cmd.exe; opt in with HERDR_TEST_REAL_SHELL=1"]
+    async fn real_direct_cmd_launch_keeps_arguments_and_has_no_shell() {
+        if std::env::var("HERDR_TEST_REAL_SHELL").as_deref() != Ok("1") {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("herdr-direct-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let launcher = dir.join("print-args.cmd");
+        std::fs::write(
+            &launcher,
+            "@echo off\r\necho ARGS=[%*]\r\nping -n 3 127.0.0.1 >nul\r\nexit /b 3\r\n",
+        )
+        .unwrap();
+        let argv: Vec<String> = ["print-args", "resume", "id-1", "--flag=x"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect();
+        let decision = crate::launch_resolve::decide_launch(
+            &argv,
+            &crate::launch_resolve::Lookup::Found {
+                kind: crate::launch_resolve::CommandKind::Application,
+                path: launcher.display().to_string(),
+            },
+            std::env::var("ComSpec").ok().as_deref(),
+        );
+        let crate::launch_resolve::LaunchDecision::DirectCmd { command_line, .. } = decision else {
+            panic!("expected DirectCmd, got {decision:?}");
+        };
+        let (events, _rx) = mpsc::channel(64);
+        let runtime = PaneRuntime::spawn_direct_launch(
+            PaneId::from_raw(77),
+            10,
+            60,
+            dir.clone(),
+            &DirectLaunchCommand::CommandLine(command_line),
+            None,
+            &PaneLaunchEnv::default(),
+            None,
+            0,
+            crate::terminal_theme::TerminalTheme::default(),
+            None,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        )
+        .unwrap();
+        let root = runtime.child_pid().unwrap();
+        let view = crate::platform::pane_exec_process_view(root, 0).unwrap();
+        assert_eq!(view.root_name.to_ascii_lowercase(), "cmd.exe");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let text = runtime.recent_unwrapped_text_snapshot(20).text;
+            if text.contains("ARGS=[resume id-1 --flag=x]")
+                && runtime.child_running() == Some(false)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "output so far: {text}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        runtime.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C7: the Microsoft Store `pwsh.exe` is an app-execution alias that cannot
+    /// be opened (error 1920) but starts by path; it is accepted only when the
+    /// reparse tag says so.
+    #[test]
+    fn app_execution_alias_is_accepted_only_for_error_1920_and_the_alias_tag() {
+        assert!(app_execution_alias_accepted(Some(1920), || true));
+        assert!(!app_execution_alias_accepted(Some(1920), || false));
+        assert!(!app_execution_alias_accepted(Some(5), || true));
+        assert!(!app_execution_alias_accepted(None, || true));
+        let mut asked = false;
+        assert!(!app_execution_alias_accepted(Some(2), || {
+            asked = true;
+            true
+        }));
+        assert!(!asked, "the reparse tag is read only after error 1920");
     }
 
     #[test]

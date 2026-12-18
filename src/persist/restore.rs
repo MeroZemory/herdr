@@ -28,6 +28,9 @@ struct AgentRestoreState<'a> {
     resumed_sessions: &'a mut HashSet<String>,
 }
 
+/// Session ids saved anywhere in the snapshot: value -> (agent, dedupe key).
+type KnownSessions = HashMap<String, Vec<(String, String)>>;
+
 struct PaneRestoreStartup<'a> {
     restore_plan: Option<crate::agent_resume::AgentResumePlan>,
     initial_history_ansi: Option<&'a str>,
@@ -39,6 +42,8 @@ struct RestoreRuntimeContext<'a> {
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'a>,
     resume_agents_on_restore: bool,
+    shell_on_demand: bool,
+    known_sessions: &'a KnownSessions,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
@@ -63,6 +68,7 @@ type RestoredTab = (
 type RestoreFailures<T> = (T, usize);
 
 /// Restore workspaces from a snapshot. Each pane gets a fresh shell in its saved cwd.
+#[cfg(test)]
 pub fn restore(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
@@ -76,6 +82,40 @@ pub fn restore(
     render_notify: Arc<Notify>,
     render_dirty: Arc<RenderSignal>,
 ) -> RestoredSession {
+    restore_with_shell_on_demand(
+        snapshot,
+        history,
+        rows,
+        cols,
+        scrollback_limit_bytes,
+        default_shell,
+        shell_mode,
+        resume_agents_on_restore,
+        false,
+        events,
+        render_notify,
+        render_dirty,
+    )
+}
+
+/// `restore` with `[experimental] shell_on_demand`: panes without a resume plan
+/// get a process-less runtime instead of a shell (design 3.3).
+// Mirrors `restore` plus the feature flag.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_with_shell_on_demand(
+    snapshot: &SessionSnapshot,
+    history: Option<&SessionHistorySnapshot>,
+    rows: u16,
+    cols: u16,
+    scrollback_limit_bytes: usize,
+    default_shell: &str,
+    shell_mode: crate::config::ShellModeConfig,
+    resume_agents_on_restore: bool,
+    shell_on_demand: bool,
+    events: mpsc::Sender<AppEvent>,
+    render_notify: Arc<Notify>,
+    render_dirty: Arc<RenderSignal>,
+) -> RestoredSession {
     let mut imported_panes = HashMap::new();
     restore_with_imports(
         snapshot,
@@ -85,6 +125,7 @@ pub fn restore(
         scrollback_limit_bytes,
         crate::pane::PaneShellConfig::new(default_shell, shell_mode),
         resume_agents_on_restore,
+        shell_on_demand,
         &mut imported_panes,
         events,
         render_notify,
@@ -207,6 +248,7 @@ fn restore_with_imports_strict(
         scrollback_limit_bytes,
         shell_config,
         resume_agents_on_restore,
+        false,
         imported_panes,
         events,
         render_notify,
@@ -226,6 +268,8 @@ fn restore_with_imports_strict(
     Ok(restored)
 }
 
+// Restore threads geometry, shell, resume and feature policy together.
+#[allow(clippy::too_many_arguments)]
 fn restore_with_imports(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
@@ -234,6 +278,7 @@ fn restore_with_imports(
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
+    shell_on_demand: bool,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -247,6 +292,7 @@ fn restore_with_imports(
         scrollback_limit_bytes,
         shell_config,
         resume_agents_on_restore,
+        shell_on_demand,
         imported_panes,
         events,
         render_notify,
@@ -255,6 +301,8 @@ fn restore_with_imports(
     .0
 }
 
+// Restore threads geometry, shell, resume and feature policy together.
+#[allow(clippy::too_many_arguments)]
 fn restore_with_imports_and_failures(
     snapshot: &SessionSnapshot,
     history: Option<&SessionHistorySnapshot>,
@@ -263,6 +311,7 @@ fn restore_with_imports_and_failures(
     scrollback_limit_bytes: usize,
     shell_config: crate::pane::PaneShellConfig<'_>,
     resume_agents_on_restore: bool,
+    shell_on_demand: bool,
     imported_panes: &mut HashMap<u32, crate::handoff_runtime::ImportedHandoffRuntime>,
     events: mpsc::Sender<AppEvent>,
     render_notify: Arc<Notify>,
@@ -281,11 +330,18 @@ fn restore_with_imports_and_failures(
     let mut terminal_runtimes = HashMap::new();
     let mut resumed_agent_sessions = HashSet::new();
     let mut failed_imports = 0;
+    let known_sessions = if shell_on_demand {
+        known_snapshot_sessions(snapshot)
+    } else {
+        KnownSessions::new()
+    };
     for (idx, ws_snap) in snapshot.workspaces.iter().enumerate() {
         let runtime_context = RestoreRuntimeContext {
             scrollback_limit_bytes,
             shell_config,
             resume_agents_on_restore,
+            shell_on_demand,
+            known_sessions: &known_sessions,
             events: events.clone(),
             render_notify: render_notify.clone(),
             render_dirty: render_dirty.clone(),
@@ -547,12 +603,16 @@ fn restore_tab(
                 enabled: runtime_context.resume_agents_on_restore,
                 resumed_sessions: resumed_agent_sessions,
             };
-            pane_restore_startup(
+            pane_restore_startup_with(
                 saved_agent_session,
                 saved_agent_resume,
+                saved_launch_argv.as_deref(),
                 &cwd,
                 saved_history,
                 &mut agent_restore,
+                runtime_context
+                    .shell_on_demand
+                    .then_some(runtime_context.known_sessions),
             )
         };
         let restored_agent_resume = saved_agent_resume
@@ -597,6 +657,10 @@ fn restore_tab(
             let terminal_id = TerminalId::alloc();
             let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone())
                 .with_pending_agent_resume_plan(plan);
+            if runtime_context.shell_on_demand {
+                // Rule 2 of the resume order reads it at the next restart.
+                terminal.launch_argv = saved_launch_argv.clone();
+            }
             if let Some(label) = saved_label {
                 terminal.set_manual_label(label);
             }
@@ -635,7 +699,21 @@ fn restore_tab(
             continue;
         }
 
-        let runtime_result = {
+        let runtime_result = if runtime_context.shell_on_demand && imported_runtime.is_none() {
+            // Nothing to resume: the pane shows its history and starts its
+            // shell on the first input (design 3.3).
+            TerminalRuntime::detached(
+                *id,
+                rows,
+                cols,
+                runtime_context.scrollback_limit_bytes,
+                crate::terminal_theme::TerminalTheme::default(),
+                None,
+                startup.initial_history_ansi,
+                None,
+                runtime_context.events.clone(),
+            )
+        } else {
             #[cfg(unix)]
             if let Some(imported) = imported_runtime {
                 TerminalRuntime::from_handoff_fd(
@@ -696,6 +774,9 @@ fn restore_tab(
                     if let Some(argv) = saved_launch_argv {
                         terminal = terminal.with_launch_argv(argv).with_respawn_shell_on_exit();
                     }
+                } else if runtime_context.shell_on_demand && saved_agent_session.is_some() {
+                    // A dormant agent pane keeps its launcher for rule 2.
+                    terminal.launch_argv = saved_launch_argv;
                 }
                 if let Some(label) = saved_label {
                     terminal.set_manual_label(label);
@@ -819,6 +900,7 @@ fn restore_tab(
     )
 }
 
+#[cfg(test)]
 fn pane_restore_startup<'a>(
     session: Option<&PaneAgentSessionSnapshot>,
     reported_resume: Option<&PaneAgentResumeSnapshot>,
@@ -826,12 +908,36 @@ fn pane_restore_startup<'a>(
     history: Option<&'a PaneHistorySnapshot>,
     agent_restore: &mut AgentRestoreState<'_>,
 ) -> PaneRestoreStartup<'a> {
+    pane_restore_startup_with(
+        session,
+        reported_resume,
+        None,
+        cwd,
+        history,
+        agent_restore,
+        None,
+    )
+}
+
+/// `shell_on_demand` carries the snapshot's known sessions when the feature is
+/// on; `None` is the upstream classification.
+fn pane_restore_startup_with<'a>(
+    session: Option<&PaneAgentSessionSnapshot>,
+    reported_resume: Option<&PaneAgentResumeSnapshot>,
+    launch_argv: Option<&[String]>,
+    cwd: &std::path::Path,
+    history: Option<&'a PaneHistorySnapshot>,
+    agent_restore: &mut AgentRestoreState<'_>,
+    shell_on_demand: Option<&KnownSessions>,
+) -> PaneRestoreStartup<'a> {
     // Native agent resume owns the conversation history. If a pane has a
     // resumable agent session and resume is enabled, do not replay saved pane
     // presentation history into that terminal, even when this pane is a
     // duplicate suppressed by session de-duplication.
     let restore_plan = if !agent_restore.enabled {
         None
+    } else if shell_on_demand.is_some() {
+        shell_on_demand_resume_plan(session, reported_resume, launch_argv, cwd)
     } else if let Some(resume) = reported_resume {
         Some(reported_resume_from_snapshot(resume).plan(cwd))
     } else {
@@ -843,15 +949,25 @@ fn pane_restore_startup<'a>(
     // back if runtime spawn fails before any agent process is started.
     let mut reserved_agent_session = None;
     let duplicate_agent_session = restore_plan.as_ref().is_some_and(|plan| {
-        if agent_restore
-            .resumed_sessions
-            .insert(plan.dedupe_key.clone())
-        {
-            reserved_agent_session = Some(plan.dedupe_key.clone());
-            false
-        } else {
-            true
+        let mut keys = vec![plan.dedupe_key.clone()];
+        if let Some(known_sessions) = shell_on_demand.filter(|_| session.is_none()) {
+            // A8: an argv-only pane also reserves every known session that its
+            // argv names, so the pane holding that session is not launched too.
+            keys.extend(argv_named_session_keys(
+                &plan.argv,
+                &plan.agent,
+                known_sessions,
+            ));
         }
+        if keys
+            .iter()
+            .any(|key| agent_restore.resumed_sessions.contains(key))
+        {
+            return true;
+        }
+        agent_restore.resumed_sessions.extend(keys);
+        reserved_agent_session = Some(plan.dedupe_key.clone());
+        false
     });
     let restore_plan = if duplicate_agent_session {
         None
@@ -869,6 +985,196 @@ fn pane_restore_startup<'a>(
         duplicate_agent_session,
         reserved_agent_session,
     }
+}
+
+/// Resume order with shell on demand (design 6.2 with A8, A9, A10):
+/// 1. a reported argv, only when the pane has no session reference or the argv
+///    names the pane's current session;
+/// 2. the launcher herdr started in this pane, rebuilt for the current session;
+/// 3. the official plan.
+///
+/// A pane with a session reference is deduplicated by its session key.
+fn shell_on_demand_resume_plan(
+    session: Option<&PaneAgentSessionSnapshot>,
+    reported_resume: Option<&PaneAgentResumeSnapshot>,
+    launch_argv: Option<&[String]>,
+    cwd: &std::path::Path,
+) -> Option<crate::agent_resume::AgentResumePlan> {
+    let official = session.and_then(|session| restore_plan_for_snapshot(session, true));
+    if let Some(resume) = reported_resume {
+        let reported = reported_resume_from_snapshot(resume).plan(cwd);
+        match (session, official.as_ref()) {
+            (None, _) => return Some(reported),
+            (Some(session), official)
+                if session.agent == resume.agent
+                    && crate::launch_resolve::reported_argv_names_session(
+                        &resume.argv,
+                        &session.value,
+                    ) =>
+            {
+                return Some(crate::agent_resume::AgentResumePlan {
+                    dedupe_key: official
+                        .map(|official| official.dedupe_key.clone())
+                        .unwrap_or(reported.dedupe_key),
+                    ..reported
+                });
+            }
+            // A stale argv names an older conversation; resume the current one.
+            _ => {}
+        }
+    }
+    let official = official?;
+    let session = session?;
+    if let Some(argv) = launch_argv.and_then(|launch_argv| {
+        crate::launch_resolve::launcher_preserving_argv(launch_argv, &official.argv, &session.value)
+    }) {
+        return Some(crate::agent_resume::AgentResumePlan { argv, ..official });
+    }
+    Some(official)
+}
+
+fn known_snapshot_sessions(snapshot: &SessionSnapshot) -> KnownSessions {
+    let mut known = KnownSessions::new();
+    for pane in snapshot
+        .workspaces
+        .iter()
+        .flat_map(|workspace| &workspace.tabs)
+        .flat_map(|tab| tab.panes.values())
+    {
+        let Some(session) = pane.agent_session.as_ref() else {
+            continue;
+        };
+        let Some(persisted) = persisted_agent_session_from_snapshot(session) else {
+            continue;
+        };
+        known.entry(session.value.clone()).or_default().push((
+            session.agent.clone(),
+            crate::agent_resume::dedupe_key(
+                &persisted.source,
+                &persisted.agent,
+                &persisted.session_ref,
+            ),
+        ));
+    }
+    known
+}
+
+/// Session keys of known sessions of the same agent that `argv` names. Only
+/// ids saved in the snapshot count; matching arbitrary tokens would let an
+/// unrelated argument suppress a session (the `a8_every_token` mutant).
+fn argv_named_session_keys(argv: &[String], agent: &str, known: &KnownSessions) -> Vec<String> {
+    let mut keys = Vec::new();
+    for (value, sessions) in known {
+        if !crate::launch_resolve::reported_argv_names_session(argv, value) {
+            continue;
+        }
+        keys.extend(
+            sessions
+                .iter()
+                .filter(|(session_agent, _)| session_agent == agent)
+                .map(|(_, key)| key.clone()),
+        );
+    }
+    keys.sort();
+    keys
+}
+
+/// What restore does for one pane, computed by the same classification
+/// (`pane_restore_startup`) in the same order (layout order per tab) as
+/// `restore`. Used by the offline `session restore-plan` dry run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestorePlanEntry {
+    pub(crate) workspace: String,
+    pub(crate) tab: usize,
+    pub(crate) pane: u32,
+    pub(crate) cwd: PathBuf,
+    pub(crate) agent_session: Option<(String, String)>,
+    pub(crate) kind: RestorePlanKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RestorePlanKind {
+    Unavailable(String),
+    /// No process until the first input (shell on demand).
+    Dormant {
+        duplicate: bool,
+    },
+    /// An eager shell (shell on demand off).
+    Shell,
+    Resume {
+        agent: String,
+        argv: Vec<String>,
+    },
+}
+
+pub(crate) fn restore_plan_preview(
+    snapshot: &SessionSnapshot,
+    resume_agents_on_restore: bool,
+    shell_on_demand: bool,
+) -> Vec<RestorePlanEntry> {
+    let known_sessions = if shell_on_demand {
+        known_snapshot_sessions(snapshot)
+    } else {
+        KnownSessions::new()
+    };
+    let mut resumed_sessions = HashSet::new();
+    let mut entries = Vec::new();
+    for workspace in &snapshot.workspaces {
+        let workspace_label = workspace
+            .id
+            .clone()
+            .or_else(|| workspace.custom_name.clone())
+            .unwrap_or_default();
+        for (tab_idx, tab) in workspace.tabs.iter().enumerate() {
+            let mut pane_ids = Vec::new();
+            collect_layout_snapshot_pane_ids(&tab.layout, &mut pane_ids);
+            for pane_id in pane_ids {
+                let saved_pane = tab.panes.get(&pane_id);
+                let cwd = saved_pane
+                    .map(|pane| pane.cwd.clone())
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
+                let agent_session = saved_pane
+                    .and_then(|pane| pane.agent_session.as_ref())
+                    .map(|session| (session.agent.clone(), session.value.clone()));
+                let kind = if !cwd.is_dir() {
+                    RestorePlanKind::Unavailable("saved directory is unavailable".into())
+                } else {
+                    let mut agent_restore = AgentRestoreState {
+                        enabled: resume_agents_on_restore,
+                        resumed_sessions: &mut resumed_sessions,
+                    };
+                    let startup = pane_restore_startup_with(
+                        saved_pane.and_then(|pane| pane.agent_session.as_ref()),
+                        saved_pane.and_then(saved_reported_resume),
+                        saved_pane.and_then(|pane| pane.launch_argv.as_deref()),
+                        &cwd,
+                        None,
+                        &mut agent_restore,
+                        shell_on_demand.then_some(&known_sessions),
+                    );
+                    match startup.restore_plan {
+                        Some(plan) => RestorePlanKind::Resume {
+                            agent: plan.agent,
+                            argv: plan.argv,
+                        },
+                        None if shell_on_demand => RestorePlanKind::Dormant {
+                            duplicate: startup.duplicate_agent_session,
+                        },
+                        None => RestorePlanKind::Shell,
+                    }
+                };
+                entries.push(RestorePlanEntry {
+                    workspace: workspace_label.clone(),
+                    tab: tab_idx,
+                    pane: pane_id,
+                    cwd,
+                    agent_session,
+                    kind,
+                });
+            }
+        }
+    }
+    entries
 }
 
 fn saved_reported_resume(pane: &super::snapshot::PaneSnapshot) -> Option<&PaneAgentResumeSnapshot> {
@@ -2169,6 +2475,300 @@ mod tests {
             for (_, runtime) in runtimes {
                 runtime.shutdown();
             }
+        }
+    }
+
+    // --- shell on demand (design 13.1 items 3, 4, 10) -----------------------
+
+    fn sod_pane(
+        cwd: &std::path::Path,
+        session: Option<&str>,
+        resume_argv: Option<&[&str]>,
+        launch_argv: Option<&[&str]>,
+    ) -> super::super::snapshot::PaneSnapshot {
+        super::super::snapshot::PaneSnapshot {
+            cwd: cwd.to_path_buf(),
+            label: None,
+            agent_name: None,
+            managed_agent_kind: None,
+            agent_session: session.map(|value| PaneAgentSessionSnapshot {
+                source: "herdr:codex".into(),
+                agent: "codex".into(),
+                kind: crate::agent_resume::AgentSessionRefKind::Id,
+                value: value.into(),
+            }),
+            agent_resume: resume_argv.map(|argv| PaneAgentResumeSnapshot {
+                source: "herdr:codex".into(),
+                agent: "codex".into(),
+                argv: argv.iter().map(|arg| arg.to_string()).collect(),
+            }),
+            launch_argv: launch_argv.map(|argv| argv.iter().map(|arg| arg.to_string()).collect()),
+        }
+    }
+
+    /// One tab with every pane kind of M3, in layout order 0..=5.
+    fn sod_fixture() -> SessionSnapshot {
+        let cwd = std::env::current_dir().unwrap();
+        let missing = cwd.join("__herdr_missing_sod_directory__");
+        assert!(!missing.exists());
+        let panes = HashMap::from([
+            // Plain shell pane: dormant.
+            (0, sod_pane(&cwd, None, None, None)),
+            // Session with the launcher herdr started: rule 2.
+            (
+                1,
+                sod_pane(
+                    &cwd,
+                    Some("s-1"),
+                    None,
+                    Some(&["codex-alt", "resume", "s-1"]),
+                ),
+            ),
+            // The same session saved only as a reported argv: one launch (A8).
+            (
+                2,
+                sod_pane(&cwd, None, Some(&["codex", "resume", "s-1"]), None),
+            ),
+            // A stale reported argv for an older conversation: rule 3 (A10).
+            (
+                3,
+                sod_pane(&cwd, Some("s-3"), Some(&["codex", "resume", "s-old"]), None),
+            ),
+            // A launcher that would keep the old id elsewhere: official plan (S19).
+            (
+                4,
+                sod_pane(
+                    &cwd,
+                    Some("s-4"),
+                    None,
+                    Some(&["codex-alt", "--pin", "s-old", "resume", "s-old"]),
+                ),
+            ),
+            // Missing directory: unavailable.
+            (5, sod_pane(&missing, Some("s-5"), None, None)),
+        ]);
+        let layout = (1..6).fold(LayoutSnapshot::Pane(0), |first, id| LayoutSnapshot::Split {
+            direction: super::super::snapshot::DirectionSnapshot::Horizontal,
+            ratio: 0.5,
+            first: Box::new(first),
+            second: Box::new(LayoutSnapshot::Pane(id)),
+        });
+        // Left-nested splits: layout order is 0, 1, ..., 5.
+        SessionSnapshot {
+            version: super::super::snapshot::SNAPSHOT_VERSION,
+            workspaces: vec![WorkspaceSnapshot {
+                id: Some("workspace".into()),
+                custom_name: None,
+                identity_cwd: cwd,
+                worktree_space: None,
+                public_pane_numbers: HashMap::new(),
+                next_public_pane_number: 0,
+                public_tab_numbers: Vec::new(),
+                next_public_tab_number: 0,
+                tabs: vec![TabSnapshot {
+                    custom_name: None,
+                    layout,
+                    panes,
+                    zoomed: false,
+                    focused: Some(0),
+                    root_pane: Some(0),
+                }],
+                active_tab: 0,
+            }],
+            active: Some(0),
+            selected: 0,
+            sidebar_width: Some(26),
+            sidebar_section_split: Some(0.5),
+            collapsed_space_keys: Default::default(),
+        }
+    }
+
+    fn strings(argv: &[&str]) -> Vec<String> {
+        argv.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn shell_on_demand_plan_classifies_every_pane_kind() {
+        let preview = restore_plan_preview(&sod_fixture(), true, true);
+        let kinds: Vec<_> = preview
+            .iter()
+            .map(|entry| (entry.pane, entry.kind.clone()))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (0, RestorePlanKind::Dormant { duplicate: false }),
+                (
+                    1,
+                    RestorePlanKind::Resume {
+                        agent: "codex".into(),
+                        argv: strings(&["codex-alt", "resume", "s-1"]),
+                    }
+                ),
+                (2, RestorePlanKind::Dormant { duplicate: true }),
+                (
+                    3,
+                    RestorePlanKind::Resume {
+                        agent: "codex".into(),
+                        argv: strings(&["codex", "resume", "s-3"]),
+                    }
+                ),
+                (
+                    4,
+                    RestorePlanKind::Resume {
+                        agent: "codex".into(),
+                        argv: strings(&["codex", "resume", "s-4"]),
+                    }
+                ),
+                (
+                    5,
+                    RestorePlanKind::Unavailable("saved directory is unavailable".into())
+                ),
+            ]
+        );
+        // With resume off every available pane is dormant.
+        assert!(restore_plan_preview(&sod_fixture(), false, true)
+            .iter()
+            .all(|entry| matches!(
+                entry.kind,
+                RestorePlanKind::Dormant { .. } | RestorePlanKind::Unavailable(_)
+            )));
+    }
+
+    /// 13.1 item 3 in both layout orders: one session saved by reference in
+    /// one pane and as an argv in another gives one launch.
+    #[test]
+    fn shell_on_demand_dedupes_a_session_saved_by_reference_and_by_argv() {
+        let mut snapshot = sod_fixture();
+        let panes = &mut snapshot.workspaces[0].tabs[0].panes;
+        let by_reference = panes.remove(&1).unwrap();
+        let by_argv = panes.remove(&2).unwrap();
+        panes.insert(1, by_argv);
+        panes.insert(2, by_reference);
+        let launches = restore_plan_preview(&snapshot, true, true)
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.kind,
+                    RestorePlanKind::Resume { argv, .. } if argv.contains(&"s-1".to_string())
+                )
+            })
+            .count();
+        assert_eq!(launches, 1);
+    }
+
+    /// I10: with the flag off the plan is upstream's classification, pane by pane.
+    #[test]
+    fn shell_on_demand_off_keeps_upstream_classification() {
+        let snapshot = sod_fixture();
+        let preview = restore_plan_preview(&snapshot, true, false);
+        let mut resumed = HashSet::new();
+        for entry in &preview {
+            let pane = &snapshot.workspaces[0].tabs[0].panes[&entry.pane];
+            if !pane.cwd.is_dir() {
+                assert!(matches!(entry.kind, RestorePlanKind::Unavailable(_)));
+                continue;
+            }
+            let mut agent_restore = AgentRestoreState {
+                enabled: true,
+                resumed_sessions: &mut resumed,
+            };
+            let upstream = pane_restore_startup(
+                pane.agent_session.as_ref(),
+                saved_reported_resume(pane),
+                &pane.cwd,
+                None,
+                &mut agent_restore,
+            );
+            match (&entry.kind, upstream.restore_plan) {
+                (RestorePlanKind::Shell, None) => {}
+                (RestorePlanKind::Resume { agent, argv }, Some(plan)) => {
+                    assert_eq!((agent, argv), (&plan.agent, &plan.argv));
+                }
+                (kind, plan) => panic!("pane {}: {kind:?} vs upstream {plan:?}", entry.pane),
+            }
+        }
+        // Upstream resumes the stale argv (pane 3); the flag changes that.
+        assert!(preview.iter().any(|entry| matches!(
+            &entry.kind,
+            RestorePlanKind::Resume { argv, .. } if argv.contains(&"s-old".to_string())
+        )));
+    }
+
+    /// S11 and S14': restore makes the decisions the dry run printed, and starts
+    /// no shell for dormant panes (the configured shell does not exist, so any
+    /// spawn attempt would show as a restore failure).
+    #[tokio::test]
+    async fn shell_on_demand_restore_matches_the_dry_run_and_spawns_nothing() {
+        let snapshot = sod_fixture();
+        let preview = restore_plan_preview(&snapshot, true, true);
+        let (events, _rx) = mpsc::channel(32);
+        let (workspaces, terminals, runtimes) = restore_with_shell_on_demand(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            "__herdr_missing_restore_shell__",
+            crate::config::ShellModeConfig::NonLogin,
+            true,
+            true,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        assert_eq!(workspaces.len(), 1);
+        let mut planned: Vec<Vec<String>> = preview
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                RestorePlanKind::Resume { argv, .. } => Some(argv.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut pending: Vec<Vec<String>> = terminals
+            .values()
+            .filter_map(|terminal| terminal.pending_agent_resume_plan.as_ref())
+            .map(|plan| plan.argv.clone())
+            .collect();
+        planned.sort();
+        pending.sort();
+        assert_eq!(pending, planned);
+        let dormant = preview
+            .iter()
+            .filter(|entry| matches!(entry.kind, RestorePlanKind::Dormant { .. }))
+            .count();
+        assert_eq!(runtimes.len(), dormant);
+        assert!(runtimes.values().all(TerminalRuntime::is_detached));
+        let unavailable = preview
+            .iter()
+            .filter(|entry| matches!(entry.kind, RestorePlanKind::Unavailable(_)))
+            .count();
+        assert_eq!(
+            terminals
+                .values()
+                .filter(|terminal| terminal.restore_error.is_some())
+                .count(),
+            unavailable
+        );
+        // Dormant agent panes keep their references for the next restart.
+        assert!(terminals
+            .values()
+            .any(|terminal| terminal.launch_argv.as_deref()
+                == Some(&strings(&["codex-alt", "resume", "s-1"])[..])));
+        let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+        let captured = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0);
+        assert_eq!(captured.version, 3);
+        let sessions: HashSet<String> = captured.workspaces[0].tabs[0]
+            .panes
+            .values()
+            .filter_map(|pane| {
+                pane.agent_session
+                    .as_ref()
+                    .map(|session| session.value.clone())
+            })
+            .collect();
+        for id in ["s-1", "s-3", "s-4", "s-5"] {
+            assert!(sessions.contains(id), "session {id} survives restore");
         }
     }
 

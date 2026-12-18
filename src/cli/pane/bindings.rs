@@ -293,6 +293,16 @@ pub(crate) fn resume() -> Input<Option<Vec<String>>> {
     )
 }
 
+pub(crate) fn exec_argv() -> Input<Vec<String>> {
+    Input::positional("argv", 1, |slot: &mut Vec<String>, value| {
+        slot.push(value.to_owned());
+        Ok(())
+    })
+    .value_name("ARG")
+    .configure(|arg| arg.required(true).num_args(1..).last(true))
+    .help("Program and arguments to make the pane's root process")
+}
+
 pub(crate) fn token() -> Input<HashMap<String, Option<String>>> {
     Input::<HashMap<String, Option<String>>>::value("token", "NAME=VALUE", |slot, value| {
         let (key, value) = crate::cli::parse_token_assignment(value)?;
@@ -708,6 +718,14 @@ pub(super) const LEAVES: &[Leaf] = &[
             params.source = super::source(params.source)?;
             Ok(Method::PaneReportAgentSession(params))
         },
+    },
+    Leaf {
+        name: "exec",
+        about: "Make a program the pane's root process (Windows, shell on demand)",
+        id: "cli:request",
+        output: Output::Quiet,
+        arguments: PaneExecProjection::arguments,
+        method: super::exec,
     },
     Leaf {
         name: "release-agent",

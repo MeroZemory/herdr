@@ -444,6 +444,26 @@ crate::cli::projection::cli_params! {
 }
 
 crate::cli::projection::cli_params! {
+    /// Make `argv` the pane's root process (shell on demand, Windows).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+    pub struct PaneExecParams => PaneExecProjection {
+        pub pane_id: String => Field::new(String::new()).input(binding::pane_id()),
+        pub argv: Vec<String> => Field::new(Vec::new()).input(binding::exec_argv()),
+        /// Resolve and start with the caller's environment and cwd.
+        #[serde(default)]
+        pub inherit_env: bool => Field::new(false).input(binding::boolean("inherit-env", true)),
+        /// Pid of the calling process; the server lets the caller's own chain
+        /// be the only processes under an idle shell.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub caller_pid: Option<u32> => Field::new(None::<u32>),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub env: Option<HashMap<String, String>> => Field::new(None::<HashMap<String, String>>),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cwd: Option<String> => Field::new(None::<String>),
+    }
+}
+
+crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct PaneReportMetadataParams => PaneMetadataProjection {
         pub pane_id: String => Field::new(String::new()).input(binding::pane_id()),
