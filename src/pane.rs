@@ -29,6 +29,7 @@ mod background_agent;
 mod cursor;
 mod input;
 mod kitty_keyboard;
+mod launch_resume;
 mod osc;
 mod state;
 mod terminal;
@@ -196,6 +197,7 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
         "CLAUDE_CODE_CHILD_SESSION",
         "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_CODE_MESSAGING_TOKEN",
+        crate::agent_resume::LAUNCHER_RESUME_ENV_VAR,
     ] {
         cmd.env_remove(key);
     }
@@ -321,6 +323,110 @@ async fn publish_agent_process_detected_event(
             "failed to deliver AgentProcessDetected event"
         );
     }
+}
+
+/// Reads the launcher's resume command from the environment of the agent process
+/// a probe identified, once per process.
+async fn observe_launcher_resume(
+    tracker: &mut launch_resume::LaunchResumeTracker,
+    state_events: &mpsc::Sender<AppEvent>,
+    pane_id: PaneId,
+    shell_pid: u32,
+    agent: Option<Agent>,
+    agent_pid: Option<u32>,
+) {
+    let (Some(agent), Some(agent_pid)) = (agent, agent_pid) else {
+        return;
+    };
+    let Some(observation) = tracker.observe(
+        shell_pid,
+        agent,
+        agent_pid,
+        &PlatformAgentProcesses,
+        std::time::Instant::now(),
+    ) else {
+        return;
+    };
+    if let Err(e) = state_events
+        .send(AppEvent::LauncherResumeObserved {
+            pane_id,
+            agent: observation.agent,
+            resume: observation.resume,
+        })
+        .await
+    {
+        warn!(
+            pane = pane_id.raw(),
+            err = %e,
+            "failed to deliver LauncherResumeObserved event"
+        );
+    }
+}
+
+/// Whether this probe reports the exit of the agent it followed, even though
+/// that process may still be running, suspended behind a new one.
+fn reports_agent_exit(action: ForegroundShellAgentAction) -> bool {
+    matches!(
+        action,
+        ForegroundShellAgentAction::ReportProcessExit
+            | ForegroundShellAgentAction::ReportReplacementProcess
+    )
+}
+
+/// A program status hides the agent process from detection, and it can end in
+/// that time. Report its exit then, or its session and resume command would
+/// outlive it.
+async fn report_unfollowed_agent_exit(
+    tracker: &mut launch_resume::LaunchResumeTracker,
+    state_events: &mpsc::Sender<AppEvent>,
+    pane_id: PaneId,
+    shell_pid: u32,
+    now: std::time::Instant,
+) {
+    if shell_pid == 0 {
+        return;
+    }
+    let Some(agent) = tracker.take_unreported_exit(shell_pid, &PlatformAgentProcesses) else {
+        return;
+    };
+    for (agent, process_exited) in [(Some(agent), true), (None, false)] {
+        publish_state_changed_event(
+            state_events.clone(),
+            pane_id,
+            agent,
+            AgentState::Unknown,
+            false,
+            false,
+            process_exited,
+            now,
+        )
+        .await;
+    }
+}
+
+/// Process detection is off while a program reports its own status, but the
+/// agent process still has to be found once.
+async fn observe_launcher_resume_of_reporting_program(
+    tracker: &mut launch_resume::LaunchResumeTracker,
+    state_events: &mpsc::Sender<AppEvent>,
+    pane_id: PaneId,
+    shell_pid: u32,
+    now: std::time::Instant,
+) {
+    if shell_pid == 0 || !tracker.reported_status_check_due(now) {
+        return;
+    }
+    let foreground_pgid = crate::detect::foreground_process_group_id(shell_pid);
+    let probe = probe_foreground_process(shell_pid, foreground_pgid);
+    observe_launcher_resume(
+        tracker,
+        state_events,
+        pane_id,
+        shell_pid,
+        probe.agent,
+        probe.agent_pid,
+    )
+    .await;
 }
 
 async fn publish_codex_prompt_observation(
@@ -617,6 +723,18 @@ impl AgentProcessLiveness for PlatformAgentProcesses {
 
     fn live_process_group(&self, shell_pid: u32, pid: u32, start_token: u64) -> Option<u32> {
         crate::platform::live_pane_process_group(shell_pid, pid, start_token)
+    }
+}
+
+impl launch_resume::LauncherProcesses for PlatformAgentProcesses {
+    fn launcher_env(&self, pid: u32) -> Option<Option<String>> {
+        crate::platform::process_env_var(pid, crate::agent_resume::LAUNCHER_RESUME_ENV_VAR)
+    }
+
+    fn agent_behind(&self, shell_pid: u32, agent: Agent, pid: u32) -> launch_resume::AgentBehind {
+        crate::detect::foreground_job(shell_pid).map_or(launch_resume::AgentBehind::Itself, |job| {
+            launch_resume::agent_behind_in_job(&job, agent, pid, |pid| self.start_token(pid))
+        })
     }
 }
 
@@ -1024,6 +1142,7 @@ fn spawn_basic_detection_task(
         let mut last_codex_prompt_ready = false;
         let mut last_self_reported_shell_check = None;
         let mut agent_job = AgentJobTracker::default();
+        let mut launcher_resume = launch_resume::LaunchResumeTracker::default();
 
         loop {
             let sleep_duration = if pending_idle.active() {
@@ -1069,6 +1188,7 @@ fn spawn_basic_detection_task(
                 agent_startup_grace_until = None;
                 pending_idle.clear();
                 agent_job = AgentJobTracker::default();
+                launcher_resume.detection_reset();
             }
 
             let now = std::time::Instant::now();
@@ -1093,6 +1213,14 @@ fn spawn_basic_detection_task(
             )
             .await;
             if authority == DetectionAuthority::Program as u8 {
+                observe_launcher_resume_of_reporting_program(
+                    &mut launcher_resume,
+                    &state_events,
+                    pane_id,
+                    pid,
+                    now,
+                )
+                .await;
                 continue;
             }
             let lifecycle_authority_active = authority == DetectionAuthority::Hook as u8;
@@ -1196,6 +1324,33 @@ fn spawn_basic_detection_task(
                         }
                     }
                 }
+                if reports_agent_exit(foreground_action) {
+                    launcher_resume.exit_reported();
+                }
+                if foreground_action != ForegroundShellAgentAction::ReportProcessExit {
+                    observe_launcher_resume(
+                        &mut launcher_resume,
+                        &state_events,
+                        pane_id,
+                        pid,
+                        new_agent,
+                        probe.agent_pid,
+                    )
+                    .await;
+                }
+            }
+
+            // Only after a probe, which may have found that the agent was
+            // started again.
+            if agent.is_none() {
+                report_unfollowed_agent_exit(
+                    &mut launcher_resume,
+                    &state_events,
+                    pane_id,
+                    pid,
+                    now,
+                )
+                .await;
             }
 
             let process_exited = pending_foreground_shell_clear
@@ -3358,6 +3513,7 @@ impl PaneRuntime {
                 let mut last_codex_prompt_ready = false;
                 let mut last_self_reported_shell_check = None;
                 let mut agent_job = AgentJobTracker::default();
+                let mut launcher_resume = launch_resume::LaunchResumeTracker::default();
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -3413,6 +3569,7 @@ impl PaneRuntime {
                         agent_startup_grace_until = None;
                         pending_idle.clear();
                         agent_job = AgentJobTracker::default();
+                        launcher_resume.detection_reset();
                     }
 
                     let now = Instant::now();
@@ -3443,6 +3600,14 @@ impl PaneRuntime {
                         }
                     }
                     if authority == DetectionAuthority::Program as u8 {
+                        observe_launcher_resume_of_reporting_program(
+                            &mut launcher_resume,
+                            &state_events,
+                            pane_id,
+                            pid,
+                            now,
+                        )
+                        .await;
                         continue;
                     }
                     let lifecycle_authority_active = authority == DetectionAuthority::Hook as u8;
@@ -3607,7 +3772,34 @@ impl PaneRuntime {
                                 }
                                 agent_changed = true;
                             }
+                            if reports_agent_exit(foreground_action) {
+                                launcher_resume.exit_reported();
+                            }
+                            if foreground_action != ForegroundShellAgentAction::ReportProcessExit {
+                                observe_launcher_resume(
+                                    &mut launcher_resume,
+                                    &state_events,
+                                    pane_id,
+                                    pid,
+                                    new_agent,
+                                    probe.agent_pid,
+                                )
+                                .await;
+                            }
                         }
+                    }
+
+                    // Only after a probe, which may have found that the agent was
+                    // started again.
+                    if agent.is_none() {
+                        report_unfollowed_agent_exit(
+                            &mut launcher_resume,
+                            &state_events,
+                            pane_id,
+                            pid,
+                            now,
+                        )
+                        .await;
                     }
 
                     let process_exited = pending_foreground_shell_clear
@@ -4841,6 +5033,7 @@ mod tests {
             "CLAUDE_CODE_CHILD_SESSION",
             "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_CODE_MESSAGING_TOKEN",
+            "HERDR_AGENT_RESUME",
         ];
         let mut cmd = CommandBuilder::new("shell");
         for key in keys {

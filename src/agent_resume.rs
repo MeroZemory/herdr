@@ -33,9 +33,85 @@ pub struct ReportedAgentResume {
     pub source: String,
     pub agent: String,
     pub argv: Vec<String>,
+    /// Set by the launcher that started the agent rather than by the agent.
+    /// `argv` may then contain `SESSION_ID_PLACEHOLDER`.
+    pub from_launcher: bool,
+}
+
+/// Set by a launcher on the agent process it starts.
+pub const LAUNCHER_RESUME_ENV_VAR: &str = "HERDR_AGENT_RESUME";
+pub const SESSION_ID_PLACEHOLDER: &str = "{session_id}";
+const MAX_LAUNCHER_RESUME_BYTES: usize = 32 * 1024;
+
+/// How a launcher wants the agent it started to be started again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LauncherResume {
+    pub argv: Vec<String>,
+    /// The conversation this run was asked to resume, for agents that report
+    /// their session only after the first message.
+    pub session_id: Option<String>,
+}
+
+impl LauncherResume {
+    pub fn parse(value: &str, running: crate::detect::Agent) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Wire {
+            agent: String,
+            argv: Vec<String>,
+            #[serde(default)]
+            session_id: Option<String>,
+        }
+
+        if value.len() > MAX_LAUNCHER_RESUME_BYTES {
+            return Err("value is too long".into());
+        }
+        let wire: Wire = serde_json::from_str(value).map_err(|err| err.to_string())?;
+        if crate::detect::parse_agent_label(&wire.agent) != Some(running) {
+            return Err("value names another agent".into());
+        }
+        validate_resume_argv(&wire.argv)?;
+        // Without it the command could open a different conversation.
+        if !wire
+            .argv
+            .iter()
+            .any(|arg| arg.contains(SESSION_ID_PLACEHOLDER))
+        {
+            return Err(format!("argv must contain {SESSION_ID_PLACEHOLDER}"));
+        }
+        Ok(Self {
+            argv: wire.argv,
+            session_id: wire.session_id,
+        })
+    }
 }
 
 impl ReportedAgentResume {
+    /// The command for `session`, or `None` when it cannot be completed.
+    pub fn for_session(&self, session: Option<(&str, &str)>) -> Option<Self> {
+        if !self.from_launcher
+            || !self
+                .argv
+                .iter()
+                .any(|arg| arg.contains(SESSION_ID_PLACEHOLDER))
+        {
+            return Some(self.clone());
+        }
+        let (agent, session_id) = session?;
+        if agent != self.agent {
+            return None;
+        }
+        let argv: Vec<String> = self
+            .argv
+            .iter()
+            .map(|arg| arg.replace(SESSION_ID_PLACEHOLDER, session_id))
+            .collect();
+        validate_resume_argv(&argv).ok()?;
+        Some(Self {
+            argv,
+            ..self.clone()
+        })
+    }
+
     /// The same command can name different sessions in different directories,
     /// for example `agent --continue`, so the directory is part of its identity.
     pub fn plan(&self, cwd: &Path) -> AgentResumePlan {
@@ -325,6 +401,14 @@ pub fn dedupe_key(source: &str, agent: &str, session_ref: &AgentSessionRef) -> S
     )
 }
 
+/// The source under which Herdr's own integration reports `agent`.
+pub(crate) fn official_agent_source(agent: &str) -> String {
+    match agent {
+        "agy" => "herdr:antigravity_cli".into(),
+        _ => format!("herdr:{agent}"),
+    }
+}
+
 pub(crate) fn is_official_agent_source(source: &str, agent: &str) -> bool {
     matches!(
         (source, agent),
@@ -402,6 +486,77 @@ mod tests {
         ] {
             assert!(validate_resume_argv(&invalid).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn launcher_resume_accepts_only_a_complete_value_for_the_running_agent() {
+        use crate::detect::Agent;
+
+        let parsed = LauncherResume::parse(
+            r#"{"agent":"claude","argv":["my-claude","--resume","{session_id}","--model","opus"],"later":1}"#,
+            Agent::Claude,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.argv,
+            argv(&["my-claude", "--resume", "{session_id}", "--model", "opus"])
+        );
+        assert_eq!(parsed.session_id, None);
+        let parsed = LauncherResume::parse(
+            r#"{"agent":"codex","argv":["my-codex","--resume={session_id}"],"session_id":"s1"}"#,
+            Agent::Codex,
+        )
+        .unwrap();
+        assert_eq!(parsed.session_id.as_deref(), Some("s1"));
+
+        for invalid in [
+            "",
+            "my-claude --resume {session_id}",
+            r#"{"argv":["my-claude","{session_id}"]}"#,
+            r#"{"agent":"claude"}"#,
+            r#"{"agent":"claude","argv":[]}"#,
+            r#"{"agent":"claude","argv":"my-claude {session_id}"}"#,
+            r#"{"agent":"claude","argv":["my-claude","--continue"]}"#,
+            r#"{"agent":"claude","argv":["{session_id}"]}"#,
+            r#"{"agent":"claude","argv":["/opt/my-claude","{session_id}"]}"#,
+            r#"{"agent":"claude","argv":["my-claude","{session_id}","can't"]}"#,
+            r#"{"agent":"claude","argv":["my-claude","{session_id}","a\nb"]}"#,
+            r#"{"agent":"codex","argv":["my-codex","resume","{session_id}"]}"#,
+            r#"{"agent":"unknown","argv":["x","{session_id}"]}"#,
+        ] {
+            assert!(
+                LauncherResume::parse(invalid, Agent::Claude).is_err(),
+                "{invalid}"
+            );
+        }
+        let long = format!(
+            r#"{{"agent":"claude","argv":["my-claude","{{session_id}}"],"pad":"{}"}}"#,
+            "x".repeat(MAX_LAUNCHER_RESUME_BYTES)
+        );
+        assert!(LauncherResume::parse(&long, Agent::Claude).is_err());
+    }
+
+    #[test]
+    fn launcher_template_is_filled_only_for_its_own_agent() {
+        let resume = ReportedAgentResume {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            argv: argv(&["my-claude", "--resume={session_id}", "{session_id}"]),
+            from_launcher: true,
+        };
+        assert_eq!(
+            resume.for_session(Some(("claude", "s1"))).unwrap().argv,
+            argv(&["my-claude", "--resume=s1", "s1"])
+        );
+        assert_eq!(resume.for_session(None), None);
+        assert_eq!(resume.for_session(Some(("codex", "s1"))), None);
+        assert_eq!(resume.for_session(Some(("claude", "it's"))), None);
+
+        let reported = ReportedAgentResume {
+            from_launcher: false,
+            ..resume
+        };
+        assert_eq!(reported.for_session(None), Some(reported.clone()));
     }
 
     #[test]

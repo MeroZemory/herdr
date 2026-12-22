@@ -939,7 +939,15 @@ fn pane_restore_startup_with<'a>(
     } else if shell_on_demand.is_some() {
         shell_on_demand_resume_plan(session, reported_resume, launch_argv, cwd)
     } else if let Some(resume) = reported_resume {
-        Some(reported_resume_from_snapshot(resume).plan(cwd))
+        launcher_resume_plan(session, resume, cwd)
+            .or_else(|| {
+                // The agent moved to another conversation before the launcher's
+                // command was completed again: open the current one.
+                session
+                    .filter(|_| resume.from_launcher)
+                    .and_then(|session| restore_plan_for_snapshot(session, true))
+            })
+            .or_else(|| Some(reported_resume_from_snapshot(resume).plan(cwd)))
     } else {
         session.and_then(|session| restore_plan_for_snapshot(session, true))
     };
@@ -987,6 +995,27 @@ fn pane_restore_startup_with<'a>(
     }
 }
 
+/// A launcher's command is completed with the pane's session when it is saved,
+/// so it shares that session's identity: two panes must not open one
+/// conversation twice because only one of them names the launcher. `None` when
+/// the command does not name that session.
+fn launcher_resume_plan(
+    session: Option<&PaneAgentSessionSnapshot>,
+    resume: &PaneAgentResumeSnapshot,
+    cwd: &std::path::Path,
+) -> Option<crate::agent_resume::AgentResumePlan> {
+    let session = session.filter(|session| {
+        resume.from_launcher
+            && session.agent == resume.agent
+            && resume.argv.iter().any(|arg| arg.contains(&session.value))
+    })?;
+    let official = restore_plan_for_snapshot(session, true)?;
+    Some(crate::agent_resume::AgentResumePlan {
+        dedupe_key: official.dedupe_key,
+        ..reported_resume_from_snapshot(resume).plan(cwd)
+    })
+}
+
 /// Resume order with shell on demand (design 6.2 with A8, A9, A10):
 /// 1. a reported argv, only when the pane has no session reference or the argv
 ///    names the pane's current session;
@@ -1002,6 +1031,9 @@ fn shell_on_demand_resume_plan(
 ) -> Option<crate::agent_resume::AgentResumePlan> {
     let official = session.and_then(|session| restore_plan_for_snapshot(session, true));
     if let Some(resume) = reported_resume {
+        if let Some(plan) = launcher_resume_plan(session, resume, cwd) {
+            return Some(plan);
+        }
         let reported = reported_resume_from_snapshot(resume).plan(cwd);
         match (session, official.as_ref()) {
             (None, _) => return Some(reported),
@@ -1190,6 +1222,7 @@ fn reported_resume_from_snapshot(
         source: resume.source.clone(),
         agent: resume.agent.clone(),
         argv: resume.argv.clone(),
+        from_launcher: resume.from_launcher,
     }
 }
 
@@ -1619,6 +1652,7 @@ mod tests {
                 "--model".into(),
                 "m".into(),
             ],
+            from_launcher: false,
         };
         let history = super::super::snapshot::PaneHistorySnapshot {
             ansi: "RESTORED_HISTORY\r\n".into(),
@@ -1648,6 +1682,7 @@ mod tests {
             source: "prime-agent".into(),
             agent: "prime-agent".into(),
             argv: vec!["prime-agent".into(), "--continue".into()],
+            from_launcher: false,
         };
         let first = pane_restore_startup(None, Some(&custom), project_a, None, &mut agent_restore);
         assert_eq!(first.restore_plan.unwrap().argv, custom.argv);
@@ -1673,6 +1708,57 @@ mod tests {
         );
         assert!(startup.restore_plan.is_none());
         assert_eq!(startup.initial_history_ansi, Some("RESTORED_HISTORY\r\n"));
+    }
+
+    #[test]
+    fn a_launchers_command_shares_the_identity_of_its_session() {
+        let session = PaneAgentSessionSnapshot {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "s1".into(),
+        };
+        let launcher = |arg: &str| PaneAgentResumeSnapshot {
+            source: "herdr:claude".into(),
+            agent: "claude".into(),
+            argv: vec!["my-claude".into(), arg.into()],
+            from_launcher: true,
+        };
+        let known = KnownSessions::new();
+        for shell_on_demand in [None, Some(&known)] {
+            let argv_of = |resume: Option<&PaneAgentResumeSnapshot>,
+                           resumed: &mut HashSet<String>| {
+                pane_restore_startup_with(
+                    Some(&session),
+                    resume,
+                    None,
+                    std::path::Path::new("/a"),
+                    None,
+                    &mut AgentRestoreState {
+                        enabled: true,
+                        resumed_sessions: resumed,
+                    },
+                    shell_on_demand,
+                )
+                .restore_plan
+                .map(|plan| plan.argv)
+            };
+            let mut resumed = HashSet::new();
+            assert_eq!(
+                argv_of(Some(&launcher("-rs1")), &mut resumed).unwrap(),
+                ["my-claude", "-rs1"]
+            );
+            assert_eq!(
+                argv_of(None, &mut resumed),
+                None,
+                "a plain pane must not open the same conversation again"
+            );
+            assert_eq!(
+                argv_of(Some(&launcher("-rs0")), &mut HashSet::new()).unwrap(),
+                ["claude", "--resume", "s1"],
+                "a command for an earlier conversation is not used"
+            );
+        }
     }
 
     #[test]
@@ -2501,6 +2587,7 @@ mod tests {
                 source: "herdr:codex".into(),
                 agent: "codex".into(),
                 argv: argv.iter().map(|arg| arg.to_string()).collect(),
+                from_launcher: false,
             }),
             launch_argv: launch_argv.map(|argv| argv.iter().map(|arg| arg.to_string()).collect()),
         }

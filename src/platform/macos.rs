@@ -1015,6 +1015,16 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     super::parse_agent_env_hint(procargs2_env(&buf)?)
 }
 
+/// One variable from a process environment. The outer `None` means the
+/// environment could not be read.
+pub fn process_env_var(pid: u32, name: &str) -> Option<Option<String>> {
+    if pid == 0 {
+        return None;
+    }
+    let buf = kern_procargs2(pid)?;
+    Some(super::env_var_from_block(procargs2_env(&buf)?, name))
+}
+
 fn procargs2_argv_start(rest: &[u8]) -> Option<usize> {
     let exec_end = rest.iter().position(|&byte| byte == 0)?;
     let mut pos = exec_end;

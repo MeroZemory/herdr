@@ -302,6 +302,7 @@ fn install_direct(app: &mut App, terminal_id: &TerminalId, seen_live: bool, laun
         source: "herdr:codex".into(),
         agent: "codex".into(),
         argv: vec!["codex-alt".into(), "resume".into(), "sess-1".into()],
+        from_launcher: false,
     });
     terminal.launch_argv = Some(vec!["codex-alt".into(), "resume".into(), "sess-1".into()]);
     terminal.respawn_shell_on_exit = true;

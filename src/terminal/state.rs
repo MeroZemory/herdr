@@ -2147,12 +2147,74 @@ impl TerminalState {
             source: source.to_string(),
             agent: agent_label.to_string(),
             argv,
+            from_launcher: false,
         };
-        if self.reported_resume.as_ref() == Some(&resume) {
+        // An agent cannot know how it was wrapped, so its launcher's command
+        // stays while that agent runs.
+        let launcher_decides = self
+            .reported_resume
+            .as_ref()
+            .is_some_and(|current| current.from_launcher && current.agent == agent_label);
+        if launcher_decides || self.reported_resume.as_ref() == Some(&resume) {
             return false;
         }
         self.set_reported_resume(Some(resume));
         true
+    }
+
+    /// Applies what the environment of the running `agent` process says about
+    /// resuming it. `None` means that process was read and names no command.
+    pub fn observe_launcher_resume(
+        &mut self,
+        agent: Agent,
+        resume: Option<crate::agent_resume::LauncherResume>,
+    ) -> Option<TerminalStateMutation> {
+        let agent_label = crate::detect::agent_label(agent);
+        let Some(resume) = resume else {
+            if self
+                .reported_resume
+                .as_ref()
+                .is_some_and(|current| current.from_launcher && current.agent == agent_label)
+            {
+                self.set_reported_resume(None);
+            }
+            return None;
+        };
+        let source = crate::agent_resume::official_agent_source(agent_label);
+        self.set_reported_resume(Some(crate::agent_resume::ReportedAgentResume {
+            source: source.clone(),
+            agent: agent_label.to_string(),
+            argv: resume.argv,
+            from_launcher: true,
+        }));
+        // A session of another agent stays too: that agent may be suspended.
+        if self.current_session_identity_for_persistence().is_some() {
+            return None;
+        }
+        self.persisted_agent_session = crate::agent_resume::session_ref_from_snapshot(
+            &source,
+            agent_label,
+            crate::agent_resume::AgentSessionRefKind::Id,
+            &resume.session_id?,
+        );
+        self.persisted_agent_session
+            .is_some()
+            .then_some(TerminalStateMutation {
+                effective_state_change: None,
+                session_ref_changed: true,
+                agent_released: false,
+            })
+    }
+
+    /// The resume command as it should be saved now, naming the pane's
+    /// current session.
+    pub fn resume_command_to_save(&self) -> Option<crate::agent_resume::ReportedAgentResume> {
+        let session = self.current_session_identity_for_persistence();
+        self.reported_resume.as_ref()?.for_session(
+            session
+                .as_ref()
+                .map(|(_, agent, _, value)| (agent.as_str(), value.as_str())),
+        )
     }
 
     pub fn reported_resume(&self) -> Option<&crate::agent_resume::ReportedAgentResume> {
@@ -2170,8 +2232,10 @@ impl TerminalState {
         let Some(resume) = self.reported_resume.as_ref() else {
             return;
         };
+        // A launcher's command belongs to the agent, whoever reports for it.
         let other_authority = self.hook_authority.as_ref().is_some_and(|authority| {
-            authority.source != resume.source || authority.agent_label != resume.agent
+            (authority.source != resume.source && !resume.from_launcher)
+                || authority.agent_label != resume.agent
         });
         let other_process = self
             .detected_agent

@@ -94,6 +94,13 @@ pub enum AppEvent {
         agent: Agent,
         observed_at: Instant,
     },
+    /// The environment of a detected agent process was read for its launcher's
+    /// resume command. `None` means the process names no usable command.
+    LauncherResumeObserved {
+        pane_id: PaneId,
+        agent: Agent,
+        resume: Option<crate::agent_resume::LauncherResume>,
+    },
     /// The current Codex input screen is visible during managed startup.
     CodexPromptObserved { pane_id: PaneId, ready: bool },
     /// Fallback detector state changed in a pane.

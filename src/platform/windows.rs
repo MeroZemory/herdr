@@ -2605,12 +2605,20 @@ fn process_creation_time(process: HANDLE) -> Option<u64> {
 }
 
 fn process_runtime_marker_from_handle(process: HANDLE) -> Option<Option<String>> {
+    process_env_var_from_handle(process, PANE_RUNTIME_MARKER_ENV_VAR)
+}
+
+/// One variable from a process environment. The outer `None` means the
+/// environment could not be read.
+pub fn process_env_var(pid: u32, name: &str) -> Option<Option<String>> {
+    let process = ProcessHandle::open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)?;
+    process_env_var_from_handle(process.0, name)
+}
+
+fn process_env_var_from_handle(process: HANDLE, name: &str) -> Option<Option<String>> {
     let parameters = read_process_parameters(process)?;
     let environment = read_process_environment(process, parameters.environment)?;
-    Some(environment_variable_from_utf16(
-        &environment,
-        PANE_RUNTIME_MARKER_ENV_VAR,
-    ))
+    Some(environment_variable_from_utf16(&environment, name))
 }
 
 fn read_process_environment(process: HANDLE, address: *const c_void) -> Option<Vec<u16>> {
@@ -5649,6 +5657,14 @@ mod tests {
         let view = super::pane_exec_process_view_from_snapshot(10, 12, &snapshot).unwrap();
         assert!(!view.shell_idle_except_caller());
         assert!(super::pane_exec_process_view_from_snapshot(99, 12, &snapshot).is_none());
+    }
+
+    #[test]
+    fn process_env_var_reads_this_process() {
+        let pid = std::process::id();
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(super::process_env_var(pid, "PATH"), Some(Some(path)));
+        assert_eq!(super::process_env_var(pid, "HERDR_NOT_SET"), Some(None));
     }
 
     #[test]

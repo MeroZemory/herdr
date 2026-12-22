@@ -231,6 +231,11 @@ pub fn session_processes(_child_pid: u32) -> Vec<u32> {
 pub fn signal_processes(_pids: &[u32], _signal: Signal) {}
 
 /// Unsupported platform stub.
+pub fn process_env_var(_pid: u32, _name: &str) -> Option<Option<String>> {
+    None
+}
+
+/// Unsupported platform stub.
 pub fn process_start_token(_pid: u32) -> Option<u64> {
     None
 }

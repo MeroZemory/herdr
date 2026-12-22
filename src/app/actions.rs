@@ -1462,6 +1462,16 @@ impl AppState {
                 })
                 .into_iter()
                 .collect(),
+            AppEvent::LauncherResumeObserved {
+                pane_id,
+                agent,
+                resume,
+            } => self
+                .update_terminal_state(pane_id, |terminal| {
+                    terminal.observe_launcher_resume(agent, resume)
+                })
+                .into_iter()
+                .collect(),
             AppEvent::CodexPromptObserved { pane_id, ready } => self
                 .update_terminal_state(pane_id, |terminal| {
                     terminal.observe_codex_prompt_ready(ready)
@@ -3793,6 +3803,222 @@ mod tests {
             state.terminals[&terminal_id].reported_resume().is_none(),
             "a late report must not revive an exited agent"
         );
+    }
+
+    fn observe_launcher(state: &mut AppState, pane_id: PaneId, agent: Agent, value: &str) {
+        state.handle_app_event(AppEvent::LauncherResumeObserved {
+            pane_id,
+            agent,
+            resume: crate::agent_resume::LauncherResume::parse(value, agent).ok(),
+        });
+    }
+
+    fn report_session(
+        state: &mut AppState,
+        pane_id: PaneId,
+        agent: &str,
+        id: &str,
+        start: &str,
+        seq: u64,
+    ) {
+        state.handle_app_event(AppEvent::AgentSessionReported {
+            pane_id,
+            source: format!("herdr:{agent}"),
+            agent_label: agent.into(),
+            seq: Some(seq),
+            session_ref: crate::agent_resume::AgentSessionRef::id(id),
+            session_start_source: Some(start.into()),
+        });
+    }
+
+    fn saved_resume(
+        state: &AppState,
+        terminal_id: &crate::terminal::TerminalId,
+    ) -> Option<Vec<String>> {
+        state.terminals[terminal_id]
+            .resume_command_to_save()
+            .map(|resume| resume.argv)
+    }
+
+    const MY_CLAUDE: &str =
+        r#"{"agent":"claude","argv":["my-claude","--resume","{session_id}","--model","opus"]}"#;
+
+    fn claude_with_launcher() -> (AppState, PaneId, crate::terminal::TerminalId) {
+        let mut state = app_with_workspaces(&["one"]);
+        let (pane_id, terminal_id) = first_pane_terminal(&state);
+        state.handle_app_event(AppEvent::AgentProcessDetected {
+            pane_id,
+            agent: Agent::Claude,
+            observed_at: std::time::Instant::now(),
+        });
+        observe_launcher(&mut state, pane_id, Agent::Claude, MY_CLAUDE);
+        (state, pane_id, terminal_id)
+    }
+
+    #[test]
+    fn launcher_resume_names_the_current_session_after_it_changes() {
+        let (mut state, pane_id, terminal_id) = claude_with_launcher();
+        assert_eq!(saved_resume(&state, &terminal_id), None);
+
+        report_session(&mut state, pane_id, "claude", "s1", "startup", 1);
+        assert_eq!(
+            saved_resume(&state, &terminal_id).unwrap(),
+            ["my-claude", "--resume", "s1", "--model", "opus"]
+        );
+        state.session_dirty = false;
+        report_session(&mut state, pane_id, "claude", "s2", "clear", 2);
+        assert!(state.session_dirty);
+        assert_eq!(
+            saved_resume(&state, &terminal_id).unwrap(),
+            ["my-claude", "--resume", "s2", "--model", "opus"]
+        );
+    }
+
+    #[test]
+    fn launcher_resume_outranks_the_agents_own_command() {
+        let (mut state, pane_id, terminal_id) = claude_with_launcher();
+        report_session(&mut state, pane_id, "claude", "s1", "startup", 1);
+        state.handle_app_event(AppEvent::AgentResumeReported {
+            pane_id,
+            source: "herdr:claude".into(),
+            agent_label: "claude".into(),
+            seq: Some(2),
+            argv: vec!["claude".into(), "--resume".into(), "s1".into()],
+        });
+        assert_eq!(saved_resume(&state, &terminal_id).unwrap()[0], "my-claude");
+    }
+
+    #[test]
+    fn launcher_resume_is_dropped_when_its_agent_exits() {
+        let (mut state, pane_id, terminal_id) = claude_with_launcher();
+        report_session(&mut state, pane_id, "claude", "s1", "startup", 1);
+        state.session_dirty = false;
+        state.handle_app_event(AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Claude),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: true,
+            observed_at: std::time::Instant::now(),
+        });
+        assert!(state.terminals[&terminal_id].reported_resume().is_none());
+        assert!(state.session_dirty);
+    }
+
+    #[test]
+    fn an_exit_behind_a_cleared_program_status_drops_session_and_command() {
+        let (mut state, pane_id, terminal_id) = claude_with_launcher();
+        report_session(&mut state, pane_id, "claude", "s1", "startup", 1);
+        for status in [
+            Some(crate::detect::ProgramStatus {
+                state: AgentState::Working,
+                agent: Some(Agent::Claude),
+            }),
+            None,
+        ] {
+            state.handle_app_event(AppEvent::ProgramStatusChanged {
+                pane_id,
+                status,
+                observed_at: std::time::Instant::now(),
+            });
+            assert!(
+                saved_resume(&state, &terminal_id).is_some(),
+                "a status change alone says nothing about the process"
+            );
+        }
+        // What detection sends once it finds the process gone.
+        for (agent, process_exited) in [(Some(Agent::Claude), true), (None, false)] {
+            state.handle_app_event(AppEvent::StateChanged {
+                pane_id,
+                agent,
+                state: AgentState::Unknown,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited,
+                observed_at: std::time::Instant::now(),
+            });
+        }
+        let terminal = &state.terminals[&terminal_id];
+        assert!(terminal.reported_resume().is_none());
+        assert!(!terminal
+            .session_ref_is_current(&crate::agent_resume::AgentSessionRef::id("s1").unwrap()));
+        assert_eq!(terminal.effective_agent_label(), None);
+    }
+
+    #[test]
+    fn a_later_run_without_a_launcher_forgets_only_the_launchers_command() {
+        let (mut state, pane_id, terminal_id) = claude_with_launcher();
+        report_session(&mut state, pane_id, "claude", "s1", "startup", 1);
+        state.handle_app_event(AppEvent::LauncherResumeObserved {
+            pane_id,
+            agent: Agent::Claude,
+            resume: None,
+        });
+        assert_eq!(saved_resume(&state, &terminal_id), None);
+
+        let own = vec!["claude".to_string(), "--resume".into(), "s1".into()];
+        state.handle_app_event(AppEvent::AgentResumeReported {
+            pane_id,
+            source: "herdr:claude".into(),
+            agent_label: "claude".into(),
+            seq: Some(2),
+            argv: own.clone(),
+        });
+        state.handle_app_event(AppEvent::LauncherResumeObserved {
+            pane_id,
+            agent: Agent::Claude,
+            resume: None,
+        });
+        assert_eq!(saved_resume(&state, &terminal_id), Some(own));
+    }
+
+    #[test]
+    fn launcher_session_fills_in_until_the_agent_reports_its_own() {
+        let mut state = app_with_workspaces(&["one"]);
+        let (pane_id, terminal_id) = first_pane_terminal(&state);
+        state.handle_app_event(AppEvent::AgentProcessDetected {
+            pane_id,
+            agent: Agent::Codex,
+            observed_at: std::time::Instant::now(),
+        });
+        state.session_dirty = false;
+        let value =
+            r#"{"agent":"codex","argv":["my-codex","resume","{session_id}"],"session_id":"s1"}"#;
+        observe_launcher(&mut state, pane_id, Agent::Codex, value);
+        assert!(state.session_dirty);
+        assert_eq!(
+            saved_resume(&state, &terminal_id).unwrap(),
+            ["my-codex", "resume", "s1"]
+        );
+
+        report_session(&mut state, pane_id, "codex", "s2", "clear", 1);
+        assert_eq!(
+            saved_resume(&state, &terminal_id).unwrap(),
+            ["my-codex", "resume", "s2"]
+        );
+        observe_launcher(&mut state, pane_id, Agent::Codex, value);
+        assert_eq!(
+            saved_resume(&state, &terminal_id).unwrap(),
+            ["my-codex", "resume", "s2"],
+            "a known session must not be replaced by the one the run started with"
+        );
+    }
+
+    #[test]
+    fn launcher_resume_survives_a_custom_reporter_for_the_same_agent() {
+        let (mut state, pane_id, terminal_id) = claude_with_launcher();
+        report_session(&mut state, pane_id, "claude", "s1", "startup", 1);
+        state.handle_app_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "custom:status".into(),
+            agent_label: "claude".into(),
+            state: AgentState::Working,
+            message: None,
+            seq: None,
+            session_ref: None,
+        });
+        assert_eq!(saved_resume(&state, &terminal_id).unwrap()[0], "my-claude");
     }
 
     #[test]

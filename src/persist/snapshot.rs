@@ -118,6 +118,9 @@ pub struct PaneAgentResumeSnapshot {
     pub source: String,
     pub agent: String,
     pub argv: Vec<String>,
+    /// The launcher that started the agent asked for this command.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_launcher: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,11 +375,12 @@ fn capture_tab(
                 })
         });
         let agent_resume = terminal
-            .and_then(|terminal| terminal.reported_resume())
+            .and_then(|terminal| terminal.resume_command_to_save())
             .map(|resume| PaneAgentResumeSnapshot {
-                source: resume.source.clone(),
-                agent: resume.agent.clone(),
-                argv: resume.argv.clone(),
+                source: resume.source,
+                agent: resume.agent,
+                argv: resume.argv,
+                from_launcher: resume.from_launcher,
             });
         panes.insert(
             id.raw(),
@@ -1337,6 +1341,42 @@ mod tests {
         assert_eq!(resume.source, "prime-agent");
         assert_eq!(resume.agent, "prime-agent");
         assert_eq!(resume.argv, vec!["prime-agent", "--resume", "a"]);
+    }
+
+    #[test]
+    fn capture_saves_the_launcher_command_filled_in() {
+        let mut state = state_with_workspaces(&["one"]);
+        let root = state.workspaces[0].tabs[0].root_pane;
+        state.ensure_test_terminals();
+        let terminal_id = state.workspaces[0].tabs[0].panes[&root]
+            .attached_terminal_id
+            .clone();
+        let terminal = state.terminals.get_mut(&terminal_id).unwrap();
+        terminal
+            .set_detected_agent_process_at(crate::detect::Agent::Claude, std::time::Instant::now());
+        terminal.observe_launcher_resume(
+            crate::detect::Agent::Claude,
+            Some(crate::agent_resume::LauncherResume {
+                argv: vec!["my-claude".into(), "--resume".into(), "{session_id}".into()],
+                session_id: Some("s1".into()),
+            }),
+        );
+
+        let snapshot = capture_from_state(&state);
+        let pane = &snapshot.workspaces[0].tabs[0].panes[&root.raw()];
+        assert_eq!(pane.agent_session.as_ref().unwrap().value, "s1");
+        let resume = pane.agent_resume.as_ref().unwrap();
+        assert_eq!(resume.argv, vec!["my-claude", "--resume", "s1"]);
+        assert!(resume.from_launcher);
+
+        let saved = serde_json::to_string(resume).unwrap();
+        let reported = saved.replace(r#","from_launcher":true"#, "");
+        assert_ne!(saved, reported);
+        let reported: PaneAgentResumeSnapshot = serde_json::from_str(&reported).unwrap();
+        assert!(!reported.from_launcher);
+        assert!(!serde_json::to_string(&reported)
+            .unwrap()
+            .contains("from_launcher"));
     }
 
     #[test]

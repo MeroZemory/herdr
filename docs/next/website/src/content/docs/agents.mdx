@@ -71,6 +71,26 @@ On Linux and macOS, a host-visible wrapper can hide the real agent process from 
 
 Some restricted Linux runtimes do not expose a terminal foreground process group. Start the Herdr server with `HERDR_PROCESS_DETECTION=child-groups` to opt into direct child-process-group inference when native detection is unavailable. Native detection remains preferred, and the default `native` mode never performs this inference. The opt-in mode is best effort: a newer background job can be mistaken for the foreground job. The variable is read by the server and requires a restart; set it in the remote server environment rather than on an attaching client.
 
+## Launchers
+
+You might start an agent through your own command, for example a script that sets a proxy, a profile, or a default model. When Herdr [resumes the agent](/docs/integrations/) after a server restart, it uses the agent's own command unless the launcher says otherwise. To have the pane come back through the launcher, set `HERDR_AGENT_RESUME` on the agent process it starts:
+
+```sh
+#!/bin/sh
+# my-claude
+export HERDR_AGENT_RESUME='{"agent":"claude","argv":["my-claude","--resume","{session_id}"]}'
+export HTTPS_PROXY=http://localhost:8080
+exec claude "$@"
+```
+
+- `agent` is the agent's name in Herdr. Another agent that inherits the variable ignores it.
+- `argv` is the command to run after a restart. It follows the same rules as [a reported resume command](/docs/add-herdr-support/#report-the-resume-command), and must contain `{session_id}`. Herdr replaces it with the pane's current conversation, so the command stays right after `/clear` or a switch to another conversation.
+- `session_id` is optional. Set it when the launcher was asked to resume a known conversation, so the pane can be restored even if the agent has not reported its session yet. Leave it out for new and forked conversations.
+
+The command is used only when Herdr knows the pane's conversation, so the agent needs the same session integration as for its normal resume. A launcher that has the agent's own name, such as a `claude` script in front of the real `claude`, needs no variable: the agent's normal resume command already runs it.
+
+Set the variable only for the agent process, not in the shell you type into, or the next agent you start there without the launcher inherits it. In a Windows `.cmd` launcher, begin with `setlocal`. Leave the first prompt out of `argv`, or it runs again after every restart. Herdr reads the variable once from the agent process it detects, and forgets the command when that process exits. A nested run of the same agent does not replace it. If one launcher starts another that also sets the variable, the inner one's command is kept. Herdr ignores an invalid value, and cannot see one set only inside a container or on another host, or on an agent running under WSL. An agent there can [report its own resume command](/docs/add-herdr-support/#report-the-resume-command).
+
 ## Blocked state
 
 Blocked detection is deliberately strict for screen-manifest agents. Herdr only marks `blocked` when the live bottom-buffer snapshot matches known visible approval, question, or permission UI. If no manifest rule matches for a known agent, Herdr falls back to `idle` and labels that fallback as `default_known_agent_idle_fallback` in explain output.
