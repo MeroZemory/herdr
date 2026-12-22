@@ -2099,9 +2099,17 @@ impl TerminalState {
         match self.hook_authority.as_ref() {
             Some(authority) => authority.source == source && authority.agent_label == agent_label,
             None => {
+                // OSC 7501 status takes over from process detection and clears
+                // `detected_agent`, but it names an agent whose exit Herdr
+                // still observes.
+                let running_agent = if self.program_status_active() {
+                    self.effective_known_agent()
+                } else {
+                    self.detected_agent
+                };
                 self.recent_agent_process_exit.is_none()
-                    && self.detected_agent.is_some()
-                    && crate::detect::parse_agent_label(agent_label) == self.detected_agent
+                    && running_agent.is_some()
+                    && crate::detect::parse_agent_label(agent_label) == running_agent
             }
         }
     }
@@ -2676,6 +2684,38 @@ mod tests {
 
         terminal.set_program_status_at(None, now + Duration::from_millis(1));
         assert_eq!(terminal.state, AgentState::Idle);
+    }
+
+    #[test]
+    fn agent_reporting_program_status_can_record_its_resume_until_it_exits() {
+        for (agent, source, label) in [
+            (Agent::Claude, "herdr:claude", "claude"),
+            (Agent::Codex, "herdr:codex", "codex"),
+        ] {
+            // The status may name its agent or leave it to process detection.
+            for status_agent in [Some(agent), None] {
+                let mut terminal = test_terminal();
+                let now = Instant::now();
+                terminal.set_detected_agent_process_at(agent, now);
+                terminal.set_program_status_at(
+                    Some(ProgramStatus {
+                        state: AgentState::Idle,
+                        agent: status_agent,
+                    }),
+                    now,
+                );
+                assert_eq!(terminal.detected_agent, None);
+
+                let argv = vec![format!("{label}-alt"), "resume".into(), "id".into()];
+                assert!(!terminal.can_record_reported_resume("herdr:pi", "pi"));
+                assert!(terminal.can_record_reported_resume(source, label));
+                assert!(terminal.record_reported_resume(source, label, Some(1), argv));
+
+                terminal.clear_program_status_on_exit(now + Duration::from_millis(1));
+                assert!(terminal.reported_resume().is_none());
+                assert!(!terminal.can_record_reported_resume(source, label));
+            }
+        }
     }
 
     #[test]
