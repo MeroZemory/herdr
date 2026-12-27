@@ -1794,6 +1794,38 @@ pub(crate) fn available_pane_shell(child_pid: u32) -> Option<String> {
     available_pane_shell_from_snapshot(child_pid, &snapshot)
 }
 
+// 목록을 공유하되 캐시에만 남은 자식 때문에 다음 주기까지 기다리지 않는다.
+// 셸 복귀를 알리거나 명령을 보내기 전에는 항상 현재 목록으로 확인한다.
+pub(crate) fn reported_shell_is_idle(child_pid: u32) -> bool {
+    confirm_shell_return(
+        child_pid,
+        &cached_foreground_processes(),
+        process_exists,
+        |pid| available_pane_shell(pid).is_some(),
+    )
+}
+
+fn confirm_shell_return(
+    child_pid: u32,
+    snapshot: &ProcessSnapshot,
+    alive: impl Fn(u32) -> bool,
+    confirm: impl FnOnce(u32) -> bool,
+) -> bool {
+    if let Some(entry) = snapshot.entry(child_pid) {
+        if !super::is_pane_shell_process_name(&entry.name) {
+            return false;
+        }
+        if snapshot
+            .children_by_parent
+            .get(&child_pid)
+            .is_some_and(|children| children.iter().any(|&idx| alive(snapshot.entries[idx].pid)))
+        {
+            return false;
+        }
+    }
+    confirm(child_pid)
+}
+
 fn available_pane_shell_from_snapshot(
     child_pid: u32,
     snapshot: &ProcessSnapshot,
@@ -5461,6 +5493,81 @@ mod tests {
 
         assert_eq!(job.process_group_id, 10);
         assert_eq!(job.processes[0].name, "powershell.exe");
+    }
+
+    #[test]
+    fn busy_reporters_share_one_snapshot_and_never_request_a_fresh_scan() {
+        let mut cache = super::ProcessSnapshotCache { cached: None };
+        let mut builds = 0;
+        for pid in 10..180 {
+            let snapshot = cache.snapshot(Duration::from_secs(60), || {
+                builds += 1;
+                (10..180)
+                    .flat_map(|root| {
+                        [
+                            test_entry(root, 1, "cmd.exe", &["cmd.exe"]),
+                            test_entry(root + 1000, root, "agent.exe", &["agent.exe"]),
+                        ]
+                    })
+                    .collect()
+            });
+            assert!(!super::confirm_shell_return(
+                pid,
+                &snapshot,
+                |child| child == pid + 1000,
+                |_| { panic!("busy pane should not enumerate processes") }
+            ));
+        }
+        assert_eq!(builds, 1);
+    }
+
+    #[test]
+    fn cached_idle_shell_requires_fresh_confirmation() {
+        let old = super::ProcessSnapshot::new(vec![
+            test_entry(10, 1, "powershell.exe", &["powershell.exe"]),
+            test_entry(20, 1, "tool.exe", &["tool.exe"]),
+        ]);
+        assert!(!super::confirm_shell_return(10, &old, |_| false, |_| false));
+        assert!(super::confirm_shell_return(
+            10,
+            &old,
+            |_| false,
+            |pid| pid == 10
+        ));
+        assert!(!super::confirm_shell_return(
+            20,
+            &old,
+            |_| false,
+            |_| panic!("not a shell")
+        ));
+        assert!(super::confirm_shell_return(
+            30,
+            &old,
+            |_| false,
+            |pid| pid == 30
+        ));
+    }
+
+    #[test]
+    fn exited_cached_child_triggers_an_immediate_recheck_even_if_replaced() {
+        let old = super::ProcessSnapshot::new(vec![
+            test_entry(10, 1, "cmd.exe", &["cmd.exe"]),
+            test_entry(11, 10, "agent.exe", &["agent.exe"]),
+        ]);
+        for idle_now in [true, false] {
+            assert_eq!(
+                super::confirm_shell_return(
+                    10,
+                    &old,
+                    |pid| {
+                        assert_eq!(pid, 11);
+                        false
+                    },
+                    |_| idle_now
+                ),
+                idle_now
+            );
+        }
     }
 
     #[test]

@@ -606,6 +606,11 @@ pub use windows::*;
 #[cfg(not(windows))]
 pub(crate) use process_cwd as pane_process_cwd;
 
+#[cfg(not(windows))]
+pub(crate) fn reported_shell_is_idle(child_pid: u32) -> bool {
+    available_pane_shell(child_pid).is_some()
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod fallback;
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

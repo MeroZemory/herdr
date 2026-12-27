@@ -247,6 +247,8 @@ struct SpawnInitialState<'a> {
     detected_agent: Option<Agent>,
     history_ansi: Option<&'a str>,
     windows_powershell_prompt_cwd_reporting: bool,
+    // 직접 실행한 cmd /c는 프롬프트로 돌아오지 않고 종료한다.
+    direct_batch: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2824,6 +2826,7 @@ impl PaneRuntime {
                 detected_agent: None,
                 history_ansi: initial_history_ansi,
                 windows_powershell_prompt_cwd_reporting,
+                direct_batch: false,
             },
             AgentDetection::Enabled,
         )
@@ -2982,6 +2985,7 @@ impl PaneRuntime {
                 detected_agent: None,
                 history_ansi: initial_history_ansi,
                 windows_powershell_prompt_cwd_reporting: false,
+                direct_batch: matches!(launch, DirectLaunchCommand::CommandLine(_)),
             },
             AgentDetection::Enabled,
         )
@@ -3583,15 +3587,19 @@ impl PaneRuntime {
                     let pid = child_pid.load(Ordering::Acquire);
                     let mut agent = agent_presence.current_agent();
                     let authority = detection_authority_for_task.load(Ordering::Acquire);
-                    report_self_reported_agent_shell_return(
-                        &self_reported_agent_active_for_task,
-                        pid,
-                        now,
-                        &mut last_self_reported_shell_check,
-                        &state_events,
-                        pane_id,
-                    )
-                    .await;
+                    // 배치 프로세스 종료는 wait_for_child가 PaneDied로 전달한다.
+                    // 상태 보고와 런처 추적은 유지하고 셸 복귀 검사만 생략한다.
+                    if !initial_state.direct_batch {
+                        report_self_reported_agent_shell_return(
+                            &self_reported_agent_active_for_task,
+                            pid,
+                            now,
+                            &mut last_self_reported_shell_check,
+                            &state_events,
+                            pane_id,
+                        )
+                        .await;
+                    }
                     // Keep theme restoration running even when the program owns detection.
                     #[allow(clippy::collapsible_if)]
                     if pid > 0 && terminal.maybe_restore_host_terminal_theme(pane_id, pid) {
